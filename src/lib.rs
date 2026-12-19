@@ -1,0 +1,16 @@
+//! luwe-audiod: system audio authority, routing policy and revocable media leases.
+
+pub mod adapters;
+pub mod audio;
+pub mod authorization;
+pub mod client;
+pub mod daemon;
+pub mod identity;
+pub mod ipc;
+pub mod lease;
+pub mod model;
+pub mod protocol;
+pub mod supervisor;
+
+pub const PROTOCOL_MAJOR: u16 = 1;
+pub const PROTOCOL_MINOR: u16 = 0;
