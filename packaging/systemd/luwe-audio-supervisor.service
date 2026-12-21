@@ -1,0 +1,27 @@
+[Unit]
+Description=LUWE system audio failure group supervisor
+Documentation=https://github.com/tsic404/luwe-audiod
+After=local-fs.target
+Before=luwe-audiod.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/bin/luwe-audio-supervisor
+RuntimeDirectory=luwe/audio-supervisor
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+StateDirectory=luwe/audio-supervisor
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+ReadWritePaths=/run/luwe/audio-supervisor /var/lib/luwe/audio-supervisor
+TimeoutStopSec=10s
+KillMode=control-group
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

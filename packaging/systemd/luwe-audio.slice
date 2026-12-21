@@ -1,0 +1,4 @@
+[Unit]
+Description=LUWE system audio failure group slice
+
+[Slice]

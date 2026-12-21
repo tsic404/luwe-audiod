@@ -1,0 +1,7 @@
+[Unit]
+Description=LUWE system audio candidate group
+Documentation=https://github.com/tsic404/luwe-audiod
+BindsTo=luwe-audio-supervisor.service
+Requires=luwe-audio-supervisor.service luwe-audiod.service luwe-audio-pipewire.service luwe-audio-wireplumber.service
+After=luwe-audio-supervisor.service luwe-audiod.service luwe-audio-pipewire.service luwe-audio-wireplumber.service
+ConditionPathExists=/run/luwe/audio-supervisor/current-group.env
