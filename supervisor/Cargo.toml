@@ -1,0 +1,20 @@
+[package]
+name = "luwe-audio-supervisor"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Managed release supervisor for the LUWE system audio failure group"
+license = "LicenseRef-proprietary"
+
+[lib]
+name = "luwe_audio_supervisor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "luwe-audio-supervisor"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

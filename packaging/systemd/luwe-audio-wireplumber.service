@@ -1,0 +1,32 @@
+[Unit]
+Description=LUWE system audio WirePlumber manager
+Documentation=https://github.com/tsic404/luwe-audiod
+BindsTo=luwe-audio-supervisor.service luwe-audiod.service
+PartOf=luwe-audio-group.target
+RefuseManualStart=yes
+ConditionPathExists=/run/luwe/audio-supervisor/current-group.env
+After=luwe-audio-supervisor.service luwe-audiod.service luwe-audio-pipewire.service
+
+[Service]
+Type=simple
+User=luwe-audiod
+Group=luwe-audiod
+Slice=luwe-audio.slice
+EnvironmentFile=/run/luwe/audio-supervisor/current-group.env
+Environment=PIPEWIRE_RUNTIME_DIR=/run/luwe-audio
+Environment=XDG_RUNTIME_DIR=/run/luwe-audio
+Environment=XDG_STATE_HOME=/var/lib/luwe-audio
+RuntimeDirectory=luwe-audio
+RuntimeDirectoryMode=0750
+StateDirectory=luwe-audio
+StateDirectoryMode=0700
+ExecStart=/usr/bin/wireplumber
+Restart=no
+KillMode=control-group
+SendSIGKILL=yes
+TimeoutStopSec=1s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/luwe-audio /var/lib/luwe-audio
