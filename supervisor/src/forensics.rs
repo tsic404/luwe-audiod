@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +20,10 @@ use crate::diagnostics;
 use crate::kernel::{AlsaSubstream, FdEntry, KernelView, UnixSocket};
 use crate::record::{ensure_private_dir, write_private_atomic, EvidenceRefs, GroupRecord};
 use crate::systemd::{JobEntry, SystemdManager, UnitState};
+use crate::systemd::{
+    COLD_START_JOURNAL_BATCH_TIMEOUT, COLD_START_JOURNAL_BUDGET, COLD_START_JOURNAL_PROBE_TIMEOUT,
+    STOP_JOURNAL_PROBE_TIMEOUT,
+};
 
 pub const EVIDENCE_VERSION: u32 = 1;
 
@@ -144,6 +149,7 @@ pub struct SystemSnapshot {
     pub jobs: Result<Vec<JobEntry>, String>,
     pub started_this_boot: BTreeMap<String, Result<bool, String>>,
     pub journal_activity: BTreeMap<String, Result<bool, String>>,
+    pub cold_start_journal_unattributed: bool,
     pub last_invocations: BTreeMap<String, Option<String>>,
     pub cgroups: BTreeMap<String, CgroupObservation>,
     pub alsa: Result<Vec<AlsaSubstream>, String>,
@@ -162,7 +168,8 @@ impl SystemSnapshot {
         systemd: &dyn SystemdManager,
         recorded_cgroups: &[String],
     ) -> Result<Self, String> {
-        let mut snapshot = Self::capture_state(config, kernel, systemd, recorded_cgroups, true)?;
+        let mut snapshot =
+            Self::capture_state(config, kernel, systemd, recorded_cgroups, true, None)?;
         snapshot.complete_closure(config, kernel, systemd, true, None)?;
         Ok(snapshot)
     }
@@ -178,6 +185,7 @@ impl SystemSnapshot {
         systemd: &dyn SystemdManager,
         recorded_cgroups: &[String],
         cold_start: bool,
+        prefetched_units: Option<&BTreeMap<String, Result<UnitState, String>>>,
     ) -> Result<Self, String> {
         let boot = kernel.boot_id()?;
         if boot != config.boot_id {
@@ -201,8 +209,15 @@ impl SystemSnapshot {
         for unit in FIXED_UNITS {
             cgroup_paths.insert(unit_cgroup_path(unit));
         }
+        let shown_units = match prefetched_units {
+            Some(units) => units.clone(),
+            None => systemd.show_units(&unit_names),
+        };
         for unit in &unit_names {
-            let shown = systemd.show_unit(unit);
+            let shown = shown_units
+                .get(unit)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("systemd state was not captured for {unit}")));
             if let Ok(state) = &shown {
                 if !state.control_group.is_empty() {
                     cgroup_paths.insert(state.control_group.clone());
@@ -235,6 +250,7 @@ impl SystemSnapshot {
             jobs,
             started_this_boot,
             journal_activity: BTreeMap::new(),
+            cold_start_journal_unattributed: false,
             last_invocations,
             cgroups,
             alsa: Ok(Vec::new()),
@@ -269,9 +285,14 @@ impl SystemSnapshot {
                     .cloned()
                     .collect()
             };
-            for unit in journal_units {
-                let probe = systemd.unit_has_journal_activity(&unit);
-                self.journal_activity.insert(unit, probe);
+            if cold_start {
+                self.probe_cold_start_journal(systemd, &journal_units);
+            } else {
+                for unit in journal_units {
+                    let probe =
+                        systemd.unit_has_journal_activity_within(&unit, STOP_JOURNAL_PROBE_TIMEOUT);
+                    self.journal_activity.insert(unit, probe);
+                }
             }
         }
         self.alsa = kernel.alsa_substreams();
@@ -296,6 +317,35 @@ impl SystemSnapshot {
         Ok(())
     }
 
+    fn probe_cold_start_journal(&mut self, systemd: &dyn SystemdManager, units: &[String]) {
+        self.probe_cold_start_journal_with_limits(
+            systemd,
+            units,
+            COLD_START_JOURNAL_BATCH_TIMEOUT,
+            COLD_START_JOURNAL_PROBE_TIMEOUT,
+            COLD_START_JOURNAL_BUDGET,
+        );
+    }
+
+    fn probe_cold_start_journal_with_limits(
+        &mut self,
+        systemd: &dyn SystemdManager,
+        units: &[String],
+        batch_timeout: Duration,
+        probe_timeout: Duration,
+        budget: Duration,
+    ) {
+        let probe = probe_cold_start_journal_with_limits(
+            systemd,
+            units,
+            batch_timeout,
+            probe_timeout,
+            budget,
+        );
+        self.journal_activity = probe.results;
+        self.cold_start_journal_unattributed = probe.batch_activity_unattributed;
+    }
+
     fn cgroup_empty(&self, path: &str) -> Result<bool, String> {
         let Some((populated, procs)) = self.cgroups.get(path) else {
             return Err(format!("cgroup {path} was not observed"));
@@ -303,6 +353,131 @@ impl SystemSnapshot {
         let populated = populated.clone()?;
         let procs = procs.clone()?;
         Ok(populated.map(|value| value == 0).unwrap_or(true) && procs.is_empty())
+    }
+}
+
+fn cold_start_journal_budget_reason(unit: &str, budget: Duration) -> String {
+    format!(
+        "cold-start journal probe budget of {} ms exhausted before {unit}; journalctl --boot did not answer within the cold-cache budget",
+        budget.as_millis()
+    )
+}
+
+#[derive(Debug, Default)]
+struct ColdStartJournalProbe {
+    results: BTreeMap<String, Result<bool, String>>,
+    batch_activity_unattributed: bool,
+}
+
+fn cold_start_journal_late_reason(unit: &str, timeout: Duration, budget: Duration) -> String {
+    format!(
+        "cold-start journal probe for {unit} returned after its {} ms allocation or the shared {} ms budget; late clean evidence cannot prove this boot clean",
+        timeout.as_millis(),
+        budget.as_millis()
+    )
+}
+
+/// Cold-start journal probes share one absolute budget from before the batch
+/// call. Batch activity is authoritative; per-unit fallback only attributes
+/// it and can never downgrade a positive batch to clean after rotation.
+fn probe_cold_start_journal_with_limits(
+    systemd: &dyn SystemdManager,
+    units: &[String],
+    batch_timeout: Duration,
+    probe_timeout: Duration,
+    budget: Duration,
+) -> ColdStartJournalProbe {
+    let mut results = BTreeMap::new();
+    if units.is_empty() {
+        return ColdStartJournalProbe {
+            results,
+            batch_activity_unattributed: false,
+        };
+    }
+    let started = Instant::now();
+    let remaining = || budget.saturating_sub(started.elapsed());
+    let batch_limit = batch_timeout.min(remaining());
+    let batch_started = Instant::now();
+    let batch = if batch_limit.is_zero() {
+        Err(cold_start_journal_budget_reason("the batch query", budget))
+    } else {
+        systemd.journal_activity_any(units, batch_limit)
+    };
+    let batch_late = batch_started.elapsed() >= batch_limit || started.elapsed() >= budget;
+    let batch_positive = matches!(&batch, Ok(Some(true)));
+    let probe_one = |unit: &String, results: &mut BTreeMap<String, Result<bool, String>>| {
+        let timeout = probe_timeout.min(remaining());
+        if timeout.is_zero() {
+            results.insert(
+                unit.clone(),
+                Err(cold_start_journal_budget_reason(unit, budget)),
+            );
+            return;
+        }
+        let probe_started = Instant::now();
+        let probe = systemd.unit_has_journal_activity_within(unit, timeout);
+        let late = probe_started.elapsed() >= timeout || started.elapsed() >= budget;
+        let probe = if late && probe.is_ok() {
+            Err(cold_start_journal_late_reason(unit, timeout, budget))
+        } else {
+            probe
+        };
+        results.insert(unit.clone(), probe);
+    };
+    match &batch {
+        Ok(Some(false)) => {
+            if batch_late {
+                let reason = if started.elapsed() >= budget {
+                    cold_start_journal_budget_reason("the batch query", budget)
+                } else {
+                    cold_start_journal_late_reason("the batch query", batch_limit, budget)
+                };
+                for unit in units {
+                    results.insert(unit.clone(), Err(reason.clone()));
+                }
+            } else {
+                for unit in units {
+                    results.insert(unit.clone(), Ok(false));
+                }
+            }
+        }
+        Ok(Some(true)) => {
+            if batch_late {
+                let reason = if started.elapsed() >= budget {
+                    cold_start_journal_budget_reason("the batch query", budget)
+                } else {
+                    cold_start_journal_late_reason("the batch query", batch_limit, budget)
+                };
+                for unit in units {
+                    results.insert(unit.clone(), Err(reason.clone()));
+                }
+            } else {
+                for unit in units {
+                    probe_one(unit, &mut results);
+                }
+            }
+        }
+        Ok(None) => {
+            for unit in units {
+                probe_one(unit, &mut results);
+            }
+        }
+        Err(error) => {
+            for unit in units {
+                results.insert(
+                    unit.clone(),
+                    Err(format!(
+                        "cold-start journal probe failed: {error}; verify systemd-journald and run `journalctl --boot --unit={unit}`"
+                    )),
+                );
+            }
+        }
+    }
+    let batch_activity_unattributed =
+        batch_positive && !batch_late && !results.values().any(|result| matches!(result, Ok(true)));
+    ColdStartJournalProbe {
+        results,
+        batch_activity_unattributed,
     }
 }
 
@@ -436,7 +611,34 @@ pub fn capture_stop_state(
     previous: Option<&GroupRecord>,
 ) -> Result<SystemSnapshot, String> {
     let recorded = recorded_cgroups(previous);
-    SystemSnapshot::capture_state(config, kernel, systemd, &recorded, previous.is_none())
+    SystemSnapshot::capture_state(config, kernel, systemd, &recorded, previous.is_none(), None)
+}
+
+/// Batched unit observation reused by the stop-issuance pass so verification
+/// and `StopUnit` do not wait for job and cgroup reads.
+pub fn capture_unit_states(
+    systemd: &dyn SystemdManager,
+    units: &[String],
+) -> BTreeMap<String, Result<UnitState, String>> {
+    systemd.show_units(units)
+}
+
+pub fn capture_stop_state_with_units(
+    config: &SupervisorConfig,
+    kernel: &dyn KernelView,
+    systemd: &dyn SystemdManager,
+    previous: Option<&GroupRecord>,
+    units: &BTreeMap<String, Result<UnitState, String>>,
+) -> Result<SystemSnapshot, String> {
+    let recorded = recorded_cgroups(previous);
+    SystemSnapshot::capture_state(
+        config,
+        kernel,
+        systemd,
+        &recorded,
+        previous.is_none(),
+        Some(units),
+    )
 }
 
 /// Extends an existing state snapshot with the decision-bearing closure
@@ -646,6 +848,12 @@ fn build_members(
     let mut reasons = Vec::new();
     let mut observations = Vec::new();
     let mut covered = vec!["snapshot:group-socket-inodes".to_string()];
+    if previous.is_none() && snapshot.cold_start_journal_unattributed {
+        reasons.push(
+            "cold start rejected: journal batch observed activity in this boot but per-unit probes could not attribute it"
+                .to_string(),
+        );
+    }
     if let Err(error) = &snapshot.jobs {
         reasons.push(format!("systemd jobs unavailable: {error}"));
     }
@@ -2728,6 +2936,551 @@ mod tests {
                     .contains("journal probe for luwe-audio-wireplumber.service failed")),
             "{:?}",
             probe.reasons
+        );
+    }
+
+    struct RecordingJournal {
+        inner: FakeSystemd,
+        probes: std::sync::Mutex<Vec<(String, std::time::Duration)>>,
+    }
+
+    impl RecordingJournal {
+        fn new(inner: FakeSystemd) -> Self {
+            Self {
+                inner,
+                probes: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn probes(&self) -> Vec<(String, std::time::Duration)> {
+            self.probes.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::systemd::SystemdManager for RecordingJournal {
+        fn show_unit(&self, unit: &str) -> Result<UnitState, String> {
+            self.inner.show_unit(unit)
+        }
+
+        fn list_jobs(&self) -> Result<Vec<crate::systemd::JobEntry>, String> {
+            self.inner.list_jobs()
+        }
+
+        fn start_unit(&self, unit: &str) -> Result<(), String> {
+            self.inner.start_unit(unit)
+        }
+
+        fn stop_unit(&self, unit: &str) -> Result<(), String> {
+            self.inner.stop_unit(unit)
+        }
+
+        fn kill_unit(&self, unit: &str, signal: &str) -> Result<(), String> {
+            self.inner.kill_unit(unit, signal)
+        }
+
+        fn unit_was_started_this_boot(&self, unit: &str) -> Result<bool, String> {
+            self.inner.unit_was_started_this_boot(unit)
+        }
+
+        fn unit_has_journal_activity(&self, unit: &str) -> Result<bool, String> {
+            self.inner.unit_has_journal_activity(unit)
+        }
+
+        fn unit_has_journal_activity_within(
+            &self,
+            unit: &str,
+            timeout: std::time::Duration,
+        ) -> Result<bool, String> {
+            self.probes
+                .lock()
+                .unwrap()
+                .push((unit.to_string(), timeout));
+            self.inner.unit_has_journal_activity(unit)
+        }
+
+        fn last_invocation_id(&self, unit: &str) -> Option<String> {
+            self.inner.last_invocation_id(unit)
+        }
+    }
+
+    #[test]
+    fn cold_start_and_stop_closure_use_separate_journal_budgets() {
+        let cold = fixture("journal-budget-cold");
+        cold.kernel.set_alsa(vec![]);
+        cold.kernel.set_unix_sockets(vec![]);
+        let manager = RecordingJournal::new(cold.systemd.clone());
+        let outcome =
+            collect_admission_evidence(&cold.config, &cold.kernel, &manager, None, NEW_GROUP)
+                .unwrap();
+        assert!(outcome.complete, "reasons: {:?}", outcome.reasons);
+        let probes = manager.probes();
+        assert_eq!(
+            probes.len(),
+            FIXED_UNITS.len() + cold.config.policy.external_substitute_units.len()
+        );
+        assert!(probes
+            .iter()
+            .all(|(_, timeout)| *timeout == COLD_START_JOURNAL_PROBE_TIMEOUT));
+        assert!(probes
+            .iter()
+            .all(|(_, timeout)| *timeout > STOP_JOURNAL_PROBE_TIMEOUT));
+
+        let stopped = fixture("journal-budget-stop");
+        let group = unstarted_member_group();
+        stopped_two_members(&stopped);
+        let manager = RecordingJournal::new(stopped.systemd.clone());
+        let probe =
+            probe_stop_closure(&stopped.config, &stopped.kernel, &manager, &group).expect("probe");
+        assert!(probe.is_clear(), "reasons: {:?}", probe.reasons);
+        let probes = manager.probes();
+        assert_eq!(probes.len(), 1, "{probes:?}");
+        assert_eq!(probes[0].0, "luwe-audio-wireplumber.service");
+        assert_eq!(probes[0].1, STOP_JOURNAL_PROBE_TIMEOUT);
+    }
+
+    struct BatchRecordingJournal {
+        inner: FakeSystemd,
+        batch: Result<Option<bool>, String>,
+        batch_delay: Duration,
+        probe_delay: Duration,
+        batch_calls: std::sync::Mutex<usize>,
+        batch_timeouts: std::sync::Mutex<Vec<Duration>>,
+        probes: std::sync::Mutex<Vec<(String, std::time::Duration)>>,
+    }
+
+    impl BatchRecordingJournal {
+        fn new(inner: FakeSystemd, batch: Result<Option<bool>, String>) -> Self {
+            Self::new_slow(inner, batch, Duration::ZERO, Duration::ZERO)
+        }
+
+        fn new_slow(
+            inner: FakeSystemd,
+            batch: Result<Option<bool>, String>,
+            batch_delay: Duration,
+            probe_delay: Duration,
+        ) -> Self {
+            Self {
+                inner,
+                batch,
+                batch_delay,
+                probe_delay,
+                batch_calls: std::sync::Mutex::new(0),
+                batch_timeouts: std::sync::Mutex::new(Vec::new()),
+                probes: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn batch_calls(&self) -> usize {
+            *self.batch_calls.lock().unwrap()
+        }
+
+        fn batch_timeouts(&self) -> Vec<Duration> {
+            self.batch_timeouts.lock().unwrap().clone()
+        }
+
+        fn probes(&self) -> Vec<(String, std::time::Duration)> {
+            self.probes.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::systemd::SystemdManager for BatchRecordingJournal {
+        fn show_unit(&self, unit: &str) -> Result<UnitState, String> {
+            self.inner.show_unit(unit)
+        }
+
+        fn list_jobs(&self) -> Result<Vec<crate::systemd::JobEntry>, String> {
+            self.inner.list_jobs()
+        }
+
+        fn start_unit(&self, unit: &str) -> Result<(), String> {
+            self.inner.start_unit(unit)
+        }
+
+        fn stop_unit(&self, unit: &str) -> Result<(), String> {
+            self.inner.stop_unit(unit)
+        }
+
+        fn kill_unit(&self, unit: &str, signal: &str) -> Result<(), String> {
+            self.inner.kill_unit(unit, signal)
+        }
+
+        fn unit_was_started_this_boot(&self, unit: &str) -> Result<bool, String> {
+            self.inner.unit_was_started_this_boot(unit)
+        }
+
+        fn unit_has_journal_activity(&self, unit: &str) -> Result<bool, String> {
+            self.inner.unit_has_journal_activity(unit)
+        }
+
+        fn journal_activity_any(
+            &self,
+            _units: &[String],
+            timeout: std::time::Duration,
+        ) -> Result<Option<bool>, String> {
+            *self.batch_calls.lock().unwrap() += 1;
+            self.batch_timeouts.lock().unwrap().push(timeout);
+            if !self.batch_delay.is_zero() {
+                std::thread::sleep(self.batch_delay);
+            }
+            self.batch.clone()
+        }
+
+        fn unit_has_journal_activity_within(
+            &self,
+            unit: &str,
+            timeout: std::time::Duration,
+        ) -> Result<bool, String> {
+            self.probes
+                .lock()
+                .unwrap()
+                .push((unit.to_string(), timeout));
+            if !self.probe_delay.is_zero() {
+                if self.probe_delay > timeout {
+                    std::thread::sleep(timeout);
+                    return Err(format!(
+                        "journal probe for {unit} timed out after {}ms",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(self.probe_delay);
+                return Ok(true);
+            }
+            self.inner.unit_has_journal_activity(unit)
+        }
+
+        fn last_invocation_id(&self, unit: &str) -> Option<String> {
+            self.inner.last_invocation_id(unit)
+        }
+    }
+
+    #[test]
+    fn cold_start_journal_batch_accepts_clean_and_rejects_active_with_diagnostics() {
+        let blocked = fixture("journal-batch-blocked");
+        blocked.kernel.set_alsa(vec![]);
+        blocked.kernel.set_unix_sockets(vec![]);
+        let manager = BatchRecordingJournal::new(blocked.systemd.clone(), Ok(Some(true)));
+        blocked.systemd.mark_journal_activity("pipewire.service");
+        let outcome =
+            collect_admission_evidence(&blocked.config, &blocked.kernel, &manager, None, NEW_GROUP)
+                .unwrap();
+        assert!(!outcome.complete);
+        assert!(
+            outcome
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("journal shows activity for pipewire.service")),
+            "{:?}",
+            outcome.reasons
+        );
+        assert_eq!(manager.batch_calls(), 1);
+        assert!(manager
+            .probes()
+            .iter()
+            .all(|(_, timeout)| *timeout == COLD_START_JOURNAL_PROBE_TIMEOUT));
+
+        let failed = fixture("journal-batch-failed");
+        failed.kernel.set_alsa(vec![]);
+        failed.kernel.set_unix_sockets(vec![]);
+        let manager = BatchRecordingJournal::new(
+            failed.systemd.clone(),
+            Err("journalctl timed out after 15000ms".into()),
+        );
+        let outcome =
+            collect_admission_evidence(&failed.config, &failed.kernel, &manager, None, NEW_GROUP)
+                .unwrap();
+        assert!(!outcome.complete);
+        assert!(
+            outcome
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("cold-start journal probe failed")
+                    && reason.contains("systemd-journald")),
+            "{:?}",
+            outcome.reasons
+        );
+        assert!(manager.probes().is_empty());
+
+        let clear = fixture("journal-batch-clear");
+        clear.kernel.set_alsa(vec![]);
+        clear.kernel.set_unix_sockets(vec![]);
+        let manager = BatchRecordingJournal::new(clear.systemd.clone(), Ok(Some(false)));
+        let outcome =
+            collect_admission_evidence(&clear.config, &clear.kernel, &manager, None, NEW_GROUP)
+                .unwrap();
+        assert!(outcome.complete, "reasons: {:?}", outcome.reasons);
+        assert_eq!(manager.batch_calls(), 1);
+        assert!(manager.probes().is_empty());
+    }
+
+    #[test]
+    fn cold_start_journal_batch_activity_is_not_downgraded_by_empty_unit_probes() {
+        let fixture = fixture("journal-batch-rotated");
+        fixture.kernel.set_alsa(vec![]);
+        fixture.kernel.set_unix_sockets(vec![]);
+        let manager = BatchRecordingJournal::new(fixture.systemd.clone(), Ok(Some(true)));
+        let outcome =
+            collect_admission_evidence(&fixture.config, &fixture.kernel, &manager, None, NEW_GROUP)
+                .unwrap();
+        assert!(
+            !outcome.complete,
+            "batch activity must reject even when every per-unit probe rotated clean"
+        );
+        assert!(
+            outcome
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("journal batch observed activity")
+                    && reason.contains("could not attribute it")),
+            "{:?}",
+            outcome.reasons
+        );
+        assert!(
+            !outcome
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("journal shows activity for")),
+            "clean per-unit readbacks must not be rewritten as activity for every unit: {:?}",
+            outcome.reasons
+        );
+        assert_eq!(manager.batch_calls(), 1);
+        assert!(!manager.probes().is_empty());
+    }
+
+    #[test]
+    fn cold_start_journal_fallback_uses_the_remaining_batch_budget() {
+        let inner = FakeSystemd::new();
+        let budget = Duration::from_millis(160);
+        let manager = BatchRecordingJournal::new_slow(
+            inner,
+            Ok(Some(true)),
+            Duration::from_millis(110),
+            Duration::from_millis(300),
+        );
+        let units = vec!["a.service".to_string(), "b.service".to_string()];
+        let started = Instant::now();
+        let probe = probe_cold_start_journal_with_limits(
+            &manager,
+            &units,
+            Duration::from_millis(200),
+            Duration::from_millis(100),
+            budget,
+        );
+        let results = &probe.results;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < budget + Duration::from_millis(80),
+            "batch plus fallback exceeded the shared budget: {elapsed:?}"
+        );
+        assert!(
+            results.values().all(|result| result.is_err()),
+            "{results:?}"
+        );
+        assert!(
+            results
+                .get("b.service")
+                .map(|result| match result {
+                    Err(error) => error.contains("budget of 160 ms exhausted"),
+                    Ok(_) => false,
+                })
+                .unwrap_or(false),
+            "{results:?}"
+        );
+        let batch_timeouts = manager.batch_timeouts();
+        assert_eq!(batch_timeouts.len(), 1);
+        assert!(
+            batch_timeouts[0] <= budget,
+            "batch must be bounded by the shared budget: {batch_timeouts:?}"
+        );
+        let probes = manager.probes();
+        assert_eq!(probes.len(), 1, "{probes:?}");
+        assert!(
+            probes[0].1 < Duration::from_millis(100),
+            "per-unit probe must only receive the remaining budget: {probes:?}"
+        );
+    }
+
+    struct ScriptedJournal {
+        inner: FakeSystemd,
+        batch: Result<Option<bool>, String>,
+        batch_delay: Duration,
+        late_probe_at: Option<usize>,
+        late_probe_delay: Duration,
+        probe_calls: std::sync::Mutex<usize>,
+    }
+
+    impl ScriptedJournal {
+        fn new(
+            inner: FakeSystemd,
+            batch: Result<Option<bool>, String>,
+            batch_delay: Duration,
+            late_probe_at: Option<usize>,
+            late_probe_delay: Duration,
+        ) -> Self {
+            Self {
+                inner,
+                batch,
+                batch_delay,
+                late_probe_at,
+                late_probe_delay,
+                probe_calls: std::sync::Mutex::new(0),
+            }
+        }
+    }
+
+    impl crate::systemd::SystemdManager for ScriptedJournal {
+        fn show_unit(&self, unit: &str) -> Result<UnitState, String> {
+            self.inner.show_unit(unit)
+        }
+
+        fn list_jobs(&self) -> Result<Vec<crate::systemd::JobEntry>, String> {
+            self.inner.list_jobs()
+        }
+
+        fn start_unit(&self, unit: &str) -> Result<(), String> {
+            self.inner.start_unit(unit)
+        }
+
+        fn stop_unit(&self, unit: &str) -> Result<(), String> {
+            self.inner.stop_unit(unit)
+        }
+
+        fn kill_unit(&self, unit: &str, signal: &str) -> Result<(), String> {
+            self.inner.kill_unit(unit, signal)
+        }
+
+        fn unit_was_started_this_boot(&self, unit: &str) -> Result<bool, String> {
+            self.inner.unit_was_started_this_boot(unit)
+        }
+
+        fn unit_has_journal_activity(&self, unit: &str) -> Result<bool, String> {
+            self.inner.unit_has_journal_activity(unit)
+        }
+
+        fn journal_activity_any(
+            &self,
+            _units: &[String],
+            _timeout: std::time::Duration,
+        ) -> Result<Option<bool>, String> {
+            if !self.batch_delay.is_zero() {
+                std::thread::sleep(self.batch_delay);
+            }
+            self.batch.clone()
+        }
+
+        fn unit_has_journal_activity_within(
+            &self,
+            unit: &str,
+            _timeout: std::time::Duration,
+        ) -> Result<bool, String> {
+            let mut calls = self.probe_calls.lock().unwrap();
+            let index = *calls;
+            *calls += 1;
+            if self.late_probe_at == Some(index) {
+                std::thread::sleep(self.late_probe_delay);
+                return Ok(false);
+            }
+            self.inner.unit_has_journal_activity(unit)
+        }
+
+        fn last_invocation_id(&self, unit: &str) -> Option<String> {
+            self.inner.last_invocation_id(unit)
+        }
+    }
+
+    fn cold_start_outcome_with_journal(
+        fixture: &Fixture,
+        manager: &dyn crate::systemd::SystemdManager,
+        batch_timeout: Duration,
+        probe_timeout: Duration,
+        budget: Duration,
+    ) -> AdmissionEvidenceOutcome {
+        let mut snapshot = SystemSnapshot::capture_state(
+            &fixture.config,
+            &fixture.kernel,
+            &fixture.systemd,
+            &[],
+            true,
+            None,
+        )
+        .unwrap();
+        snapshot.alsa = Ok(vec![]);
+        snapshot.alsa_owner_cgroups = BTreeMap::new();
+        snapshot.unix_sockets = Ok(vec![]);
+        snapshot.pid_fds = BTreeMap::new();
+        snapshot.pid_meta = BTreeMap::new();
+        snapshot.pid_fds_scanned = true;
+        snapshot.confirmation = None;
+        let units: Vec<String> = snapshot.units.keys().cloned().collect();
+        snapshot.probe_cold_start_journal_with_limits(
+            manager,
+            &units,
+            batch_timeout,
+            probe_timeout,
+            budget,
+        );
+        write_admission_evidence(&fixture.config, &snapshot, None, NEW_GROUP).unwrap()
+    }
+
+    #[test]
+    fn cold_start_rejects_late_clean_batch_even_when_other_evidence_is_clean() {
+        let fixture = fixture("journal-late-clean-batch");
+        let manager = ScriptedJournal::new(
+            fixture.systemd.clone(),
+            Ok(Some(false)),
+            Duration::from_millis(80),
+            None,
+            Duration::ZERO,
+        );
+        let outcome = cold_start_outcome_with_journal(
+            &fixture,
+            &manager,
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+            Duration::from_millis(200),
+        );
+        assert!(
+            !outcome.complete,
+            "a clean batch answer after its deadline must not admit a cold start"
+        );
+        assert!(
+            outcome
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("late clean evidence")),
+            "{:?}",
+            outcome.reasons
+        );
+    }
+
+    #[test]
+    fn cold_start_rejects_late_clean_final_unit_probe_even_when_other_evidence_is_clean() {
+        let fixture = fixture("journal-late-clean-probe");
+        let unit_count = FIXED_UNITS.len() + fixture.config.policy.external_substitute_units.len();
+        let manager = ScriptedJournal::new(
+            fixture.systemd.clone(),
+            Ok(None),
+            Duration::ZERO,
+            Some(unit_count - 1),
+            Duration::from_millis(80),
+        );
+        let outcome = cold_start_outcome_with_journal(
+            &fixture,
+            &manager,
+            Duration::from_millis(30),
+            Duration::from_millis(30),
+            Duration::from_millis(200),
+        );
+        assert!(
+            !outcome.complete,
+            "a late clean final single-unit answer must not admit a cold start"
+        );
+        assert!(
+            outcome
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("late clean evidence")),
+            "{:?}",
+            outcome.reasons
         );
     }
 }

@@ -92,6 +92,8 @@ pub struct GroupRecord {
     pub stop: Option<StopRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_disposition: Option<KillDispositionRecord>,
     pub last_evidence: Option<EvidenceRefs>,
     pub notes: Vec<String>,
     pub updated_at_ns: u64,
@@ -115,6 +117,7 @@ impl GroupRecord {
             admission: None,
             stop: None,
             recovery: None,
+            kill_disposition: None,
             last_evidence: None,
             notes: Vec::new(),
             updated_at_ns: now_ns,
@@ -212,6 +215,79 @@ pub struct StopRecord {
     pub kill_window_ms: u64,
     pub supervisor: String,
     pub result_reasons: Vec<String>,
+    #[serde(default)]
+    pub kill_round: u32,
+    #[serde(default)]
+    pub timing: StopTimingRecord,
+    #[serde(default)]
+    pub kill_attempts: Vec<KillAttemptRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloseTimingRecord {
+    pub issued_at_ns: u64,
+    pub deadline_ns: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StopTimingRecord {
+    pub first_registered_at_ns: u64,
+    pub stop_deadline_ns: u64,
+    pub deployment_window_end_ns: u64,
+    pub close_issued_at_ns: Option<u64>,
+    pub close_source: String,
+    #[serde(default)]
+    pub first_close_proven: bool,
+    pub reported_close_timing: Option<CloseTimingRecord>,
+    pub close_timing_status: String,
+    #[serde(default)]
+    pub c_r5_deadline_ns: Option<u64>,
+    pub effective_kill_deadline_ns: Option<u64>,
+    #[serde(default)]
+    pub accounting_deadline_ns: u64,
+}
+
+impl Default for StopTimingRecord {
+    fn default() -> Self {
+        Self {
+            first_registered_at_ns: 0,
+            stop_deadline_ns: 0,
+            deployment_window_end_ns: 0,
+            close_issued_at_ns: None,
+            close_source: "missing".into(),
+            first_close_proven: false,
+            reported_close_timing: None,
+            close_timing_status: "missing".into(),
+            c_r5_deadline_ns: None,
+            effective_kill_deadline_ns: None,
+            accounting_deadline_ns: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KillAttemptRecord {
+    #[serde(default)]
+    pub attempt_id: String,
+    pub request_id: String,
+    pub unit: String,
+    pub invocation_id: Option<String>,
+    pub signal: String,
+    pub effective_kill_deadline_ns: Option<u64>,
+    pub outcome: crate::systemd::KillOutcome,
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub send_stage: String,
+    #[serde(default)]
+    pub write_started_at_ns: Option<u64>,
+    #[serde(default)]
+    pub write_completed_at_ns: Option<u64>,
+    #[serde(default)]
+    pub bytes_written: usize,
+    #[serde(default)]
+    pub reply_observed_at_ns: Option<u64>,
+    #[serde(default)]
+    pub validation_completed_at_ns: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -223,6 +299,21 @@ pub struct RecoveryRecord {
     pub reasons: Vec<String>,
     pub evidence: Option<EvidenceRefs>,
     pub updated_at_ns: u64,
+    #[serde(default)]
+    pub kill_round: u32,
+    #[serde(default)]
+    pub timing: Option<StopTimingRecord>,
+    #[serde(default)]
+    pub kill_attempts: Vec<KillAttemptRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KillDispositionRecord {
+    pub source: String,
+    pub boot: String,
+    pub group: String,
+    pub observed_at_ns: u64,
+    pub all_requests_disposed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

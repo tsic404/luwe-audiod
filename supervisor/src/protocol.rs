@@ -47,12 +47,32 @@ pub enum Request {
         boot: String,
         group: String,
         reason: StopReason,
+        close_timing: CloseTiming,
     },
     ReadAdmission {
         id: String,
         boot: String,
         group: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTiming {
+    Missing,
+    Invalid,
+    Valid { issued_at_ns: u64, deadline_ns: u64 },
+}
+
+impl CloseTiming {
+    pub fn as_record(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Valid {
+                issued_at_ns,
+                deadline_ns,
+            } => Some((issued_at_ns, deadline_ns)),
+            _ => None,
+        }
+    }
 }
 
 impl Request {
@@ -139,9 +159,10 @@ pub fn parse_request(packet: &[u8]) -> Result<Request, ParseFailure> {
 
     match op {
         OP_STOP_GROUP => {
-            require_fields(
+            require_fields_with_optional(
                 object,
                 &["v", "op", "id", "boot", "group", "reason"],
+                &["close_timing"],
                 op,
                 &id,
             )?;
@@ -151,11 +172,13 @@ pub fn parse_request(packet: &[u8]) -> Result<Request, ParseFailure> {
             let Some(reason) = StopReason::parse(reason_text) else {
                 return Err(invalid(Some(op), Some(&id), "unknown stop reason"));
             };
+            let close_timing = parse_close_timing(object.get("close_timing"));
             Ok(Request::StopGroup {
                 id,
                 boot,
                 group,
                 reason,
+                close_timing,
             })
         }
         OP_READ_ADMISSION => {
@@ -182,6 +205,49 @@ fn require_fields(
         ));
     }
     Ok(())
+}
+
+fn require_fields_with_optional(
+    object: &Map<String, Json>,
+    required: &[&str],
+    optional: &[&str],
+    op: &str,
+    id: &str,
+) -> Result<(), ParseFailure> {
+    if required.iter().any(|key| !object.contains_key(*key))
+        || object
+            .keys()
+            .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
+    {
+        return Err(invalid(
+            Some(op),
+            Some(id),
+            "request has missing or unexpected fields",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_close_timing(value: Option<&Json>) -> CloseTiming {
+    let Some(value) = value else {
+        return CloseTiming::Missing;
+    };
+    let Some(object) = value.as_object() else {
+        return CloseTiming::Invalid;
+    };
+    if object.len() != 2 {
+        return CloseTiming::Invalid;
+    }
+    let Some(issued_at_ns) = object.get("issued_at_ns").and_then(Json::as_u64) else {
+        return CloseTiming::Invalid;
+    };
+    let Some(deadline_ns) = object.get("deadline_ns").and_then(Json::as_u64) else {
+        return CloseTiming::Invalid;
+    };
+    CloseTiming::Valid {
+        issued_at_ns,
+        deadline_ns,
+    }
 }
 
 fn require_string<'a>(
@@ -308,6 +374,7 @@ mod tests {
                 boot: "22222222222222222222222222222222".into(),
                 group: "33333333333333333333333333333333".into(),
                 reason: StopReason::CloseUnproven,
+                close_timing: CloseTiming::Missing,
             }
         );
         let admission = br#"{"v":1,"op":"ReadAdmission","id":"11111111111111111111111111111111","boot":"22222222222222222222222222222222","group":"33333333333333333333333333333333"}"#;
@@ -336,6 +403,63 @@ mod tests {
             assert_eq!(value["code"], ERR_INVALID_ARGUMENT);
             assert!(value.get("group").is_none());
             assert!(value.get("evidence").is_none());
+        }
+    }
+
+    #[test]
+    fn stop_group_close_timing_is_optional_and_bad_shapes_do_not_reject_takeover() {
+        let base = r#"{"v":1,"op":"StopGroup","id":"11111111111111111111111111111111","boot":"22222222222222222222222222222222","group":"33333333333333333333333333333333","reason":"close_unproven""#;
+        let missing = parse_request(format!("{base}}}").as_bytes()).expect("missing close timing");
+        assert_eq!(
+            missing,
+            Request::StopGroup {
+                id: "11111111111111111111111111111111".into(),
+                boot: "22222222222222222222222222222222".into(),
+                group: "33333333333333333333333333333333".into(),
+                reason: StopReason::CloseUnproven,
+                close_timing: CloseTiming::Missing,
+            }
+        );
+        let valid = parse_request(
+            format!(r#"{base},"close_timing":{{"issued_at_ns":100,"deadline_ns":600}}}}"#)
+                .as_bytes(),
+        )
+        .expect("valid close timing");
+        assert_eq!(
+            valid,
+            Request::StopGroup {
+                id: "11111111111111111111111111111111".into(),
+                boot: "22222222222222222222222222222222".into(),
+                group: "33333333333333333333333333333333".into(),
+                reason: StopReason::CloseUnproven,
+                close_timing: CloseTiming::Valid {
+                    issued_at_ns: 100,
+                    deadline_ns: 600,
+                },
+            }
+        );
+        let invalid_shapes = [
+            format!(r#"{base},"close_timing":null}}"#),
+            format!(r#"{base},"close_timing":{{}}}}"#),
+            format!(r#"{base},"close_timing":{{"issued_at_ns":100}}}}"#),
+            format!(
+                r#"{base},"close_timing":{{"issued_at_ns":100,"deadline_ns":600,"extra":1}}}}"#
+            ),
+            format!(r#"{base},"close_timing":{{"issued_at_ns":-1,"deadline_ns":600}}}}"#),
+            format!(r#"{base},"close_timing":{{"issued_at_ns":"100","deadline_ns":600}}}}"#),
+        ];
+        for payload in invalid_shapes {
+            let parsed = parse_request(payload.as_bytes()).expect("takeover must still parse");
+            assert!(
+                matches!(
+                    parsed,
+                    Request::StopGroup {
+                        close_timing: CloseTiming::Invalid,
+                        ..
+                    }
+                ),
+                "unexpected parse for {payload}: {parsed:?}"
+            );
         }
     }
 

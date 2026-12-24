@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,31 @@ use luwe_audio_supervisor::fixtures::{
 use luwe_audio_supervisor::kernel::{
     AlsaSubstream, FdEntry, KernelView, RealKernelView, UnixSocket,
 };
-use luwe_audio_supervisor::protocol::{ERR_AUTHORITY_UNAVAILABLE, ERR_NOT_AUTHORIZED};
-use luwe_audio_supervisor::systemd::{JobEntry, SystemdManager, UnitState};
+use luwe_audio_supervisor::protocol::{
+    ERR_AUTHORITY_UNAVAILABLE, ERR_CONFLICT, ERR_NOT_AUTHORIZED,
+};
+use luwe_audio_supervisor::systemd::{JobEntry, KillSubmission, SystemdManager, UnitState};
+
+fn raw_stop_request(
+    id: &str,
+    boot: &str,
+    group: &str,
+    reason: &str,
+    close_timing: Option<serde_json::Value>,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut body = serde_json::json!({
+        "v": 1,
+        "op": "StopGroup",
+        "id": id,
+        "boot": boot,
+        "group": group,
+        "reason": reason,
+    });
+    if let Some(timing) = close_timing {
+        body["close_timing"] = timing;
+    }
+    serde_json::to_vec(&body)
+}
 
 #[test]
 fn admission_requires_real_slice_cgroup_hierarchy() {
@@ -344,8 +367,16 @@ fn serial_deadline_persists_quarantine_before_blocked_forensics_returns() {
     let group = h.launch(&mut coordinator);
 
     let request_id = new_id();
+    let close_issued_at_ns = h.clock.now_ns();
     let accepted = parse_response(&coordinator.handle_request(
-        &stop_request(&request_id, BOOT, &group, "close_unproven"),
+        &stop_request_with_close_timing(
+            &request_id,
+            BOOT,
+            &group,
+            "close_unproven",
+            close_issued_at_ns,
+            close_issued_at_ns + 500_000_000,
+        ),
         h.audiod_peer(),
         Some(h.audiod_peer()),
     ));
@@ -445,8 +476,16 @@ fn watchdog_persists_quarantine_while_kill_manager_call_is_blocked() {
     let group = h.launch(&mut coordinator);
 
     let request_id = new_id();
+    let close_issued_at_ns = h.clock.now_ns();
     let accepted = parse_response(&coordinator.handle_request(
-        &stop_request(&request_id, BOOT, &group, "close_unproven"),
+        &stop_request_with_close_timing(
+            &request_id,
+            BOOT,
+            &group,
+            "close_unproven",
+            close_issued_at_ns,
+            close_issued_at_ns + 500_000_000,
+        ),
         h.audiod_peer(),
         Some(h.audiod_peer()),
     ));
@@ -491,17 +530,11 @@ fn watchdog_persists_quarantine_while_kill_manager_call_is_blocked() {
     }
 
     drop(release);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while fixed_unit_kills(&h.systemd.calls()).len() < 3 {
-        assert!(
-            Instant::now() < deadline,
-            "verified SIGKILL escalation did not resume after the manager call returned"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(fixed_unit_kills(&h.systemd.calls())
-        .iter()
-        .all(|(_, signal)| signal == "SIGKILL"));
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        fixed_unit_kills(&h.systemd.calls()).is_empty(),
+        "verification that returns after the 500 ms stop+kill window must not signal"
+    );
 
     let persisted = read_json(&h.record_path());
     assert_eq!(persisted["phase"], "quarantined");
@@ -512,6 +545,1621 @@ fn watchdog_persists_quarantine_while_kill_manager_call_is_blocked() {
     assert_eq!(coordinator.lifecycle_name(), "quarantined");
     assert!(coordinator.record().current_group.is_none());
     assert_eq!(group_target_starts(&h.systemd.calls()), 1);
+}
+
+#[test]
+fn kill_escalation_observes_the_absolute_stop_plus_kill_deadline() {
+    fn run_case(label: &str, release_delay_ms: u64, expect_kills: bool) {
+        let h = Harness::new(label);
+        let mut config = h.config.clone();
+        config.policy.stop_window_ms = 300;
+        config.policy.kill_window_ms = 200;
+        assert_eq!(config.policy.quarantine_deadline_window_ms(), 500);
+
+        let gate = Gate::new();
+        let manager = Arc::new(BlockingShowUnit {
+            inner: h.systemd.clone(),
+            gate: gate.clone(),
+        });
+        let mut coordinator =
+            Coordinator::new(config, Arc::new(h.kernel.clone()), manager).expect("coordinator");
+        let group = h.launch(&mut coordinator);
+
+        h.clock.advance_ms(100);
+        let registration_ns = h.clock.now_ns();
+        let close_issued_at_ns = registration_ns - 100_000_000;
+        let audiod_deadline_ns = close_issued_at_ns + 500_000_000;
+        let expected_effective_deadline_ns = registration_ns + 400_000_000;
+        let accepted = parse_response(&coordinator.handle_request(
+            &stop_request_with_close_timing(
+                &new_id(),
+                BOOT,
+                &group,
+                "close_unproven",
+                close_issued_at_ns,
+                audiod_deadline_ns,
+            ),
+            h.audiod_peer(),
+            Some(h.audiod_peer()),
+        ));
+        assert_eq!(accepted["status"], "accepted", "{accepted}");
+        let entry = coordinator.record().group(&group).expect("group record");
+        let timing = &entry.stop.as_ref().expect("stop record").timing;
+        assert_eq!(timing.first_registered_at_ns, registration_ns);
+        assert_eq!(timing.close_issued_at_ns, Some(close_issued_at_ns));
+        assert_eq!(timing.close_source, "audiod_close_timing");
+        assert_eq!(timing.close_timing_status, "accepted");
+        assert_eq!(
+            timing.deployment_window_end_ns,
+            registration_ns + 500_000_000
+        );
+        assert_eq!(
+            timing.c_r5_deadline_ns,
+            Some(expected_effective_deadline_ns)
+        );
+        assert_eq!(
+            timing.effective_kill_deadline_ns,
+            Some(expected_effective_deadline_ns),
+            "the earlier audiod close deadline must bound the kill window"
+        );
+        coordinator.tick();
+
+        gate.set_blocked(true);
+        h.clock.advance_ms(310);
+        gate.wait_entered(Duration::from_secs(2));
+        let release = GateRelease(gate.clone());
+        if release_delay_ms > 0 {
+            h.clock.advance_ms(release_delay_ms);
+        }
+        drop(release);
+        if expect_kills {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while fixed_unit_kills(&h.systemd.calls()).len() < 3 {
+                assert!(
+                    Instant::now() < deadline,
+                    "the 310 ms send attempt is inside the derived deadline and must issue SIGKILL"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(fixed_unit_kills(&h.systemd.calls())
+                .iter()
+                .all(|(_, signal)| signal == "SIGKILL"));
+        } else {
+            thread::sleep(Duration::from_millis(50));
+            assert!(
+                fixed_unit_kills(&h.systemd.calls()).is_empty(),
+                "verification returning after the absolute kill deadline must not signal"
+            );
+        }
+        h.clock.set(expected_effective_deadline_ns + 1);
+        coordinator.tick();
+        let entry = coordinator.record().group(&group).expect("group record");
+        let stop = entry.stop.as_ref().expect("stop record");
+        assert_eq!(stop.kill_attempts.len(), 3, "{:?}", stop.kill_attempts);
+        assert!(stop
+            .kill_attempts
+            .iter()
+            .all(|attempt| attempt.effective_kill_deadline_ns
+                == Some(expected_effective_deadline_ns)));
+        for attempt in &stop.kill_attempts {
+            if expect_kills {
+                assert_eq!(
+                    attempt.outcome,
+                    luwe_audio_supervisor::systemd::KillOutcome::Committed
+                );
+            } else {
+                assert_eq!(
+                    attempt.outcome,
+                    luwe_audio_supervisor::systemd::KillOutcome::Expired
+                );
+                assert_eq!(attempt.bytes_written, 0);
+            }
+        }
+        let persisted = read_json(&h.record_path());
+        assert_eq!(persisted["phase"], "quarantined");
+        assert_eq!(persisted["groups"][0]["stop"]["status"], "quarantined");
+    }
+
+    run_case("repair-kill-before-deadline", 0, true);
+    run_case("repair-kill-after-deadline", 140, false);
+}
+
+#[test]
+fn effective_kill_deadline_takes_the_earliest_window_or_shorter_close_deadline() {
+    fn run_case(
+        label: &str,
+        quarantine_window_ms: Option<u64>,
+        kill_window_ms: u64,
+        close_offset_ms: u64,
+        reported_deadline_offset_ms: u64,
+        expected_c_r5_offset_ms: u64,
+        expected_effective_offset_ms: u64,
+    ) {
+        let h = Harness::new(label);
+        let mut config = h.config.clone();
+        config.policy.stop_window_ms = 300;
+        config.policy.kill_window_ms = kill_window_ms;
+        if let Some(window_ms) = quarantine_window_ms {
+            config.policy.quarantine_window_ms = window_ms;
+        }
+        let gate = Gate::new();
+        let manager = Arc::new(BlockingShowUnit {
+            inner: h.systemd.clone(),
+            gate: gate.clone(),
+        });
+        let mut coordinator =
+            Coordinator::new(config, Arc::new(h.kernel.clone()), manager).expect("coordinator");
+        let group = h.launch(&mut coordinator);
+        h.clock.advance_ms(100);
+        let registration_ns = h.clock.now_ns();
+        let close_issued_at_ns = registration_ns - close_offset_ms * 1_000_000;
+        let reported_deadline_ns = registration_ns + reported_deadline_offset_ms * 1_000_000;
+        let expected_c_r5_ns = registration_ns + expected_c_r5_offset_ms * 1_000_000;
+        let expected_effective_ns = registration_ns + expected_effective_offset_ms * 1_000_000;
+        let accepted = parse_response(&coordinator.handle_request(
+            &stop_request_with_close_timing(
+                &new_id(),
+                BOOT,
+                &group,
+                "close_unproven",
+                close_issued_at_ns,
+                reported_deadline_ns,
+            ),
+            h.audiod_peer(),
+            Some(h.audiod_peer()),
+        ));
+        assert_eq!(accepted["status"], "accepted", "{accepted}");
+        let timing = coordinator
+            .record()
+            .group(&group)
+            .and_then(|entry| entry.stop.as_ref())
+            .map(|stop| stop.timing.clone())
+            .expect("stop timing");
+        assert_eq!(
+            timing.c_r5_deadline_ns,
+            Some(expected_c_r5_ns),
+            "{timing:?}"
+        );
+        assert_eq!(
+            timing.effective_kill_deadline_ns,
+            Some(expected_effective_ns),
+            "{timing:?}"
+        );
+        if expected_c_r5_offset_ms != expected_effective_offset_ms {
+            assert_ne!(
+                timing.c_r5_deadline_ns, timing.effective_kill_deadline_ns,
+                "the C-R5 deadline and the effective kill deadline must stay distinct: {timing:?}"
+            );
+        }
+        coordinator.tick();
+
+        gate.set_blocked(true);
+        h.clock.advance_ms(310);
+        gate.wait_entered(Duration::from_secs(2));
+        let release = GateRelease(gate.clone());
+        h.clock
+            .advance_ms(expected_effective_offset_ms.saturating_sub(310));
+        drop(release);
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            fixed_unit_kills(&h.systemd.calls()).is_empty(),
+            "the earliest deadline {expected_effective_ns} must prevent any SIGKILL"
+        );
+        h.clock.set(expected_effective_ns + 1);
+        coordinator.tick();
+        let stop = coordinator
+            .record()
+            .group(&group)
+            .and_then(|entry| entry.stop.clone())
+            .expect("stop record");
+        assert_eq!(stop.kill_attempts.len(), 3, "{:?}", stop.kill_attempts);
+        assert!(stop.kill_attempts.iter().all(|attempt| {
+            attempt.outcome == luwe_audio_supervisor::systemd::KillOutcome::Expired
+                && attempt.bytes_written == 0
+                && attempt.effective_kill_deadline_ns == Some(expected_effective_ns)
+        }));
+        h.clock.set(expected_c_r5_ns.max(expected_effective_ns) + 1);
+        coordinator.tick();
+        assert_eq!(coordinator.record().phase, "quarantined");
+    }
+
+    run_case("repair-short-hard-deadline", None, 200, 100, 350, 350, 350);
+    run_case("repair-short-kill-window", None, 50, 100, 400, 400, 350);
+    run_case(
+        "repair-shorter-c-r5-window",
+        Some(450),
+        200,
+        50,
+        400,
+        400,
+        400,
+    );
+    run_case(
+        "repair-shorter-hard-and-kill-window",
+        Some(450),
+        50,
+        50,
+        400,
+        400,
+        350,
+    );
+}
+
+#[test]
+fn reported_close_timing_beyond_a_shorter_hard_deadline_is_rejected_not_clamped() {
+    let h = Harness::new("repair-hard-deadline-rejected");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    config.policy.quarantine_window_ms = 450;
+    let mut coordinator = h.coordinator(&config);
+    let group = h.launch(&mut coordinator);
+    h.clock.advance_ms(100);
+    let registration_ns = h.clock.now_ns();
+    let close_issued_at_ns = registration_ns - 100_000_000;
+    let reported_deadline_ns = registration_ns + 400_000_000;
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request_with_close_timing(
+            &new_id(),
+            BOOT,
+            &group,
+            "close_unproven",
+            close_issued_at_ns,
+            reported_deadline_ns,
+        ),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    let timing = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing");
+    assert_eq!(
+        timing.c_r5_deadline_ns, None,
+        "a report later than the shorter hard deadline must not be clipped into an accepted value: {timing:?}"
+    );
+    assert_eq!(timing.effective_kill_deadline_ns, None, "{timing:?}");
+    assert!(
+        timing
+            .close_timing_status
+            .starts_with("rejected: deadline_ns exceeds"),
+        "{timing:?}"
+    );
+    assert!(timing.reported_close_timing.is_some(), "{timing:?}");
+    coordinator.tick();
+    assert_eq!(fixed_unit_stops(&h.systemd.calls()).len(), 3);
+    h.clock.advance_ms(310);
+    coordinator.tick();
+    assert!(fixed_unit_kills(&h.systemd.calls()).is_empty());
+}
+
+#[test]
+fn missing_or_invalid_close_timing_still_takes_over_without_a_kill_budget() {
+    fn run_case(
+        label: &str,
+        payload: impl FnOnce(&str, &str, &str, u64) -> Vec<u8>,
+        expected_status: &str,
+    ) {
+        let h = Harness::new(label);
+        let mut config = h.config.clone();
+        config.policy.stop_window_ms = 300;
+        config.policy.kill_window_ms = 200;
+        let mut coordinator = h.coordinator(&config);
+        let group = h.launch(&mut coordinator);
+        let registration_ns = h.clock.now_ns();
+        let request = payload(&new_id(), BOOT, &group, registration_ns);
+        let accepted = parse_response(&coordinator.handle_request(
+            &request,
+            h.audiod_peer(),
+            Some(h.audiod_peer()),
+        ));
+        assert_eq!(accepted["status"], "accepted", "{accepted}");
+        coordinator.tick();
+        assert_eq!(fixed_unit_stops(&h.systemd.calls()).len(), 3);
+        let timing = coordinator
+            .record()
+            .group(&group)
+            .and_then(|entry| entry.stop.as_ref())
+            .map(|stop| stop.timing.clone())
+            .expect("stop timing");
+        assert_eq!(
+            timing.effective_kill_deadline_ns, None,
+            "unproven timing must not authorize any kill: {timing:?}"
+        );
+        assert_eq!(timing.c_r5_deadline_ns, None, "{timing:?}");
+        assert!(timing.close_issued_at_ns.is_none(), "{timing:?}");
+        assert!(!timing.first_close_proven, "{timing:?}");
+        assert_eq!(timing.close_source, "unproven", "{timing:?}");
+        assert!(
+            timing.accounting_deadline_ns > registration_ns,
+            "{timing:?}"
+        );
+        assert!(
+            timing.close_timing_status == expected_status
+                || timing.close_timing_status.starts_with(expected_status),
+            "expected {expected_status}, got {timing:?}"
+        );
+
+        h.clock.advance_ms(310);
+        coordinator.tick();
+        assert!(
+            fixed_unit_kills(&h.systemd.calls()).is_empty(),
+            "no SIGKILL may be attempted without verified close timing"
+        );
+        let stop = coordinator
+            .record()
+            .group(&group)
+            .and_then(|entry| entry.stop.clone())
+            .expect("stop record");
+        assert_eq!(stop.kill_attempts.len(), 3, "{:?}", stop.kill_attempts);
+        assert!(stop.kill_attempts.iter().all(|attempt| {
+            attempt.outcome == luwe_audio_supervisor::systemd::KillOutcome::NotIssued
+                && attempt.bytes_written == 0
+                && attempt.effective_kill_deadline_ns.is_none()
+        }));
+
+        h.clock.advance_ms(200);
+        coordinator.tick();
+        assert_eq!(coordinator.record().phase, "quarantined");
+        assert_eq!(
+            coordinator
+                .record()
+                .group(&group)
+                .and_then(|entry| entry.stop.as_ref())
+                .map(|stop| stop.status.as_str()),
+            Some("quarantined")
+        );
+    }
+
+    run_case(
+        "repair-missing-close-timing",
+        |id, boot, group, _| stop_request(id, boot, group, "close_unproven"),
+        "missing",
+    );
+    run_case(
+        "repair-invalid-close-timing",
+        |id, boot, group, registration_ns| {
+            raw_stop_request(
+                id,
+                boot,
+                group,
+                "close_unproven",
+                Some(serde_json::json!({"issued_at_ns": registration_ns})),
+            )
+            .expect("serialize invalid close timing")
+        },
+        "invalid",
+    );
+    run_case(
+        "repair-rejected-close-timing",
+        |id, boot, group, registration_ns| {
+            raw_stop_request(
+                id,
+                boot,
+                group,
+                "close_unproven",
+                Some(serde_json::json!({
+                    "issued_at_ns": registration_ns + 1,
+                    "deadline_ns": registration_ns + 1 + 500_000_000,
+                })),
+            )
+            .expect("serialize rejected close timing")
+        },
+        "rejected:",
+    );
+}
+
+#[test]
+fn member_exit_timestamp_bounds_the_synthetic_kill_deadline() {
+    let h = Harness::new("repair-member-exit-close-time");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    let gate = Gate::new();
+    let manager = Arc::new(BlockingShowUnit {
+        inner: h.systemd.clone(),
+        gate: gate.clone(),
+    });
+    let mut coordinator =
+        Coordinator::new(config, Arc::new(h.kernel.clone()), manager).expect("coordinator");
+    let group = h.launch(&mut coordinator);
+    let pipewire_invocation = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.member("luwe-audio-pipewire.service"))
+        .and_then(|member| member.invocation.clone())
+        .expect("recorded pipewire invocation");
+
+    h.clock.advance_ms(100);
+    let registration_ns = h.clock.now_ns();
+    let exit_ns = registration_ns - 100_000_000;
+    let mut state = inactive_unit("luwe-audio-pipewire.service");
+    state.invocation_id = Some(pipewire_invocation);
+    state.result = "exit-code".into();
+    state.exec_main_exit_monotonic = exit_ns / 1_000;
+    h.systemd.set_unit(state);
+    coordinator.tick();
+
+    let timing = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing");
+    assert_eq!(timing.first_registered_at_ns, registration_ns);
+    assert_eq!(timing.close_source, "systemd_exec_main_exit");
+    assert_eq!(timing.close_issued_at_ns, Some(exit_ns));
+    assert!(
+        !timing.first_close_proven,
+        "an exit timestamp proves that exit, not that no earlier close occurred: {timing:?}"
+    );
+    assert_eq!(
+        timing.close_timing_status,
+        "observed_exit_timestamp_not_proven_first_close"
+    );
+    let expected_deadline_ns = exit_ns + 500_000_000;
+    assert_eq!(timing.c_r5_deadline_ns, Some(expected_deadline_ns));
+    assert_eq!(
+        timing.effective_kill_deadline_ns,
+        Some(expected_deadline_ns)
+    );
+
+    coordinator.tick();
+    gate.set_blocked(true);
+    h.clock.advance_ms(310);
+    gate.wait_entered(Duration::from_secs(2));
+    let release = GateRelease(gate.clone());
+    // The effective deadline is registration + 400 ms; release at +450 ms.
+    h.clock.advance_ms(140);
+    drop(release);
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        fixed_unit_kills(&h.systemd.calls()).is_empty(),
+        "an exit-anchored kill window must not send after registration + 400 ms"
+    );
+    h.clock.set(expected_deadline_ns + 1);
+    coordinator.tick();
+    let stop = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.clone())
+        .expect("stop record");
+    assert_eq!(stop.kill_attempts.len(), 3, "{:?}", stop.kill_attempts);
+    assert!(stop.kill_attempts.iter().all(|attempt| {
+        attempt.outcome == luwe_audio_supervisor::systemd::KillOutcome::Expired
+            && attempt.bytes_written == 0
+            && attempt.effective_kill_deadline_ns == Some(expected_deadline_ns)
+    }));
+    assert_eq!(coordinator.record().phase, "quarantined");
+}
+
+#[test]
+fn supervisor_first_close_gets_the_c_r5_window_and_commits_inside_it() {
+    let h = Harness::new("repair-supervisor-first-close");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 700;
+    let gate = Gate::new();
+    let manager = Arc::new(BlockingKill {
+        inner: h.systemd.clone(),
+        gate: gate.clone(),
+        finished: Mutex::new(mpsc::channel().0),
+        deadlines: Mutex::new(Vec::new()),
+    });
+    let mut coordinator =
+        Coordinator::new(config, Arc::new(h.kernel.clone()), manager.clone()).expect("coordinator");
+    let group = h.launch(&mut coordinator);
+    h.clock.advance_ms(10);
+    let registration_ns = h.clock.now_ns();
+    coordinator.handle_shutdown();
+
+    let registered_timing = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing");
+    assert_eq!(registered_timing.first_registered_at_ns, registration_ns);
+    assert!(
+        registered_timing.close_issued_at_ns.is_none(),
+        "registration alone must not masquerade as the supervisor's first close: {registered_timing:?}"
+    );
+    assert_eq!(registered_timing.close_source, "unproven");
+    assert!(!registered_timing.first_close_proven);
+    assert_eq!(registered_timing.c_r5_deadline_ns, None);
+    assert_eq!(registered_timing.effective_kill_deadline_ns, None);
+
+    h.clock.advance_ms(50);
+    let stop_unit_issued_at_ns = h.clock.now_ns();
+    coordinator.tick();
+    assert_eq!(fixed_unit_stops(&h.systemd.calls()).len(), 3);
+    let timing = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing after StopUnit");
+    assert_eq!(timing.close_source, "supervisor_stop_unit");
+    assert_eq!(timing.close_issued_at_ns, Some(stop_unit_issued_at_ns));
+    assert!(timing.first_close_proven);
+    assert_eq!(
+        timing.close_timing_status,
+        "supervisor_first_close_recorded"
+    );
+    let expected_deadline_ns = stop_unit_issued_at_ns + 500_000_000;
+    assert_eq!(timing.c_r5_deadline_ns, Some(expected_deadline_ns));
+    assert_eq!(
+        timing.effective_kill_deadline_ns,
+        Some(expected_deadline_ns)
+    );
+    let persisted = read_json(&h.record_path());
+    assert_eq!(
+        persisted["groups"][0]["stop"]["timing"]["close_source"],
+        "supervisor_stop_unit"
+    );
+    assert_eq!(
+        persisted["groups"][0]["stop"]["timing"]["close_issued_at_ns"],
+        stop_unit_issued_at_ns
+    );
+
+    gate.set_blocked(true);
+    h.clock.advance_ms(250);
+    gate.wait_entered(Duration::from_secs(2));
+    h.clock.advance_ms(190);
+    gate.set_blocked(false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while fixed_unit_kills(&h.systemd.calls()).len() < 3 {
+        assert!(Instant::now() < deadline, "kill did not complete in window");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let deadlines = manager.deadlines.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(deadlines.len(), 3, "{deadlines:?}");
+    assert!(deadlines
+        .iter()
+        .all(|deadline| *deadline == expected_deadline_ns));
+    drop(deadlines);
+
+    h.clock.set(expected_deadline_ns + 1);
+    coordinator.tick();
+    let stop = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.clone())
+        .expect("stop record");
+    assert_eq!(stop.kill_attempts.len(), 3, "{:?}", stop.kill_attempts);
+    assert!(stop.kill_attempts.iter().all(|attempt| {
+        attempt.outcome == luwe_audio_supervisor::systemd::KillOutcome::Committed
+            && attempt.effective_kill_deadline_ns == Some(expected_deadline_ns)
+    }));
+    assert_eq!(coordinator.record().phase, "quarantined");
+}
+
+#[test]
+fn stop_group_replay_requires_identical_close_timing_and_never_updates_it() {
+    let h = Harness::new("repair-close-timing-replay");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    let mut coordinator = h.coordinator(&config);
+    let group = h.launch(&mut coordinator);
+    h.clock.advance_ms(100);
+    let registration_ns = h.clock.now_ns();
+    let close_issued_at_ns = registration_ns - 100_000_000;
+    let deadline_ns = registration_ns + 400_000_000;
+    let request_id = new_id();
+    let payload = stop_request_with_close_timing(
+        &request_id,
+        BOOT,
+        &group,
+        "close_unproven",
+        close_issued_at_ns,
+        deadline_ns,
+    );
+    let first = coordinator.handle_request(&payload, h.audiod_peer(), Some(h.audiod_peer()));
+    assert_eq!(parse_response(&first)["status"], "accepted");
+    let recorded_timing = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing");
+    assert_eq!(
+        recorded_timing.effective_kill_deadline_ns,
+        Some(registration_ns + 400_000_000)
+    );
+
+    let replay = coordinator.handle_request(&payload, h.audiod_peer(), Some(h.audiod_peer()));
+    assert_eq!(parse_response(&replay)["status"], "accepted");
+    let after_replay = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing");
+    assert_eq!(after_replay, recorded_timing);
+
+    let changed = stop_request_with_close_timing(
+        &request_id,
+        BOOT,
+        &group,
+        "close_unproven",
+        close_issued_at_ns,
+        registration_ns + 350_000_000,
+    );
+    let conflict = coordinator.handle_request(&changed, h.audiod_peer(), Some(h.audiod_peer()));
+    assert_error(&parse_response(&conflict), ERR_CONFLICT);
+    let after_conflict = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing");
+    assert_eq!(
+        after_conflict, recorded_timing,
+        "a conflicting replay must not update the original close timing"
+    );
+}
+
+#[test]
+fn supervisor_restart_does_not_reset_the_stop_kill_deadline() {
+    let h = Harness::new("repair-restart-kill-deadline");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    let mut first = Coordinator::new(
+        config.clone(),
+        Arc::new(h.kernel.clone()),
+        Arc::new(h.systemd.clone()),
+    )
+    .expect("coordinator");
+    let group = h.launch(&mut first);
+    h.clock.advance_ms(100);
+    let registration_ns = h.clock.now_ns();
+    let close_issued_at_ns = registration_ns - 100_000_000;
+    let deadline_ns = close_issued_at_ns + 500_000_000;
+    let accepted = parse_response(&first.handle_request(
+        &stop_request_with_close_timing(
+            &new_id(),
+            BOOT,
+            &group,
+            "close_unproven",
+            close_issued_at_ns,
+            deadline_ns,
+        ),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    first.tick();
+    let original_timing = first
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing");
+    assert_eq!(
+        original_timing.effective_kill_deadline_ns,
+        Some(registration_ns + 400_000_000)
+    );
+
+    h.clock.advance_ms(310);
+    let mut next_config = config;
+    next_config.supervisor_invocation = SUPERVISOR_NEXT.to_string();
+    let mut second = h.coordinator(&next_config);
+    second.start().expect("restart");
+    assert_eq!(second.lifecycle_name(), "stopping");
+    let restarted_timing = second
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing after restart");
+    assert_eq!(
+        restarted_timing, original_timing,
+        "a supervisor restart must retain the original timing"
+    );
+
+    h.clock.set(registration_ns + 450_000_000);
+    second.tick();
+    assert!(
+        fixed_unit_kills(&h.systemd.calls()).is_empty(),
+        "a restart after the original deadline must not grant a new send budget"
+    );
+    assert_eq!(second.record().phase, "quarantined");
+}
+
+#[test]
+fn restart_of_stop_with_unproven_timing_does_not_open_a_kill_round() {
+    let h = Harness::new("repair-restart-unproven-timing");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    let mut first = Coordinator::new(
+        config.clone(),
+        Arc::new(h.kernel.clone()),
+        Arc::new(h.systemd.clone()),
+    )
+    .expect("coordinator");
+    let group = h.launch(&mut first);
+    let registration_ns = h.clock.now_ns();
+    let accepted = parse_response(&first.handle_request(
+        &stop_request(&new_id(), BOOT, &group, "close_unproven"),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    first.tick();
+    let original = first
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing");
+    assert_eq!(original.effective_kill_deadline_ns, None);
+
+    h.clock.advance_ms(310);
+    let mut next_config = config;
+    next_config.supervisor_invocation = SUPERVISOR_NEXT.to_string();
+    let mut second = h.coordinator(&next_config);
+    second.start().expect("restart");
+    second.tick();
+    let restarted = second
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing after restart");
+    assert_eq!(restarted, original);
+    assert_eq!(
+        restarted.first_registered_at_ns, registration_ns,
+        "restart must not re-register the same generation"
+    );
+    assert!(
+        fixed_unit_kills(&h.systemd.calls()).is_empty(),
+        "unproven close timing must not open a kill round after restart"
+    );
+    let stop = second
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.clone())
+        .expect("stop record");
+    assert!(
+        stop.kill_attempts.is_empty()
+            || stop.kill_attempts.iter().all(|attempt| {
+                attempt.outcome == luwe_audio_supervisor::systemd::KillOutcome::NotIssued
+                    && attempt.bytes_written == 0
+            }),
+        "{:?}",
+        stop.kill_attempts
+    );
+}
+
+#[test]
+fn expired_takeover_still_issues_stop_unit_without_kill_or_new_generation() {
+    let h = Harness::new("repair-expired-takeover");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    let mut coordinator = h.coordinator(&config);
+    let group = h.launch(&mut coordinator);
+    h.clock.advance_ms(700);
+    let registration_ns = h.clock.now_ns();
+    let close_issued_at_ns = registration_ns - 600_000_000;
+    let deadline_ns = close_issued_at_ns + 500_000_000;
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request_with_close_timing(
+            &new_id(),
+            BOOT,
+            &group,
+            "close_unproven",
+            close_issued_at_ns,
+            deadline_ns,
+        ),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    coordinator.tick();
+    assert_eq!(
+        fixed_unit_stops(&h.systemd.calls()).len(),
+        3,
+        "an already-expired trusted takeover must still issue normal StopUnit"
+    );
+    assert!(
+        fixed_unit_kills(&h.systemd.calls()).is_empty(),
+        "an already-expired takeover has no kill budget"
+    );
+    assert_eq!(coordinator.lifecycle_name(), "quarantined");
+    assert_eq!(coordinator.record().phase, "quarantined");
+    assert_eq!(group_target_starts(&h.systemd.calls()), 1);
+    let stop = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.clone())
+        .expect("stop record");
+    assert!(stop.kill_attempts.is_empty());
+    assert_eq!(
+        stop.timing.effective_kill_deadline_ns,
+        Some(deadline_ns),
+        "{:?}",
+        stop.timing
+    );
+}
+
+#[test]
+fn restart_within_the_kill_window_does_not_retransmit_kill_unit() {
+    let h = Harness::new("repair-restart-no-retransmit");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    let mut first = Coordinator::new(
+        config.clone(),
+        Arc::new(h.kernel.clone()),
+        Arc::new(h.systemd.clone()),
+    )
+    .expect("coordinator");
+    let group = h.launch(&mut first);
+    let registration_ns = h.clock.now_ns();
+    let accepted = parse_response(&first.handle_request(
+        &stop_request_with_close_timing(
+            &new_id(),
+            BOOT,
+            &group,
+            "close_unproven",
+            registration_ns,
+            registration_ns + 400_000_000,
+        ),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    first.tick();
+    assert_eq!(fixed_unit_stops(&h.systemd.calls()).len(), 3);
+
+    h.clock.advance_ms(310);
+    first.tick();
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while fixed_unit_kills(&h.systemd.calls()).len() < 3 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "first kill round did not dispatch"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let persisted = read_json(&h.record_path());
+    assert_eq!(
+        persisted["groups"][0]["stop"]["kill_round"], 1,
+        "{persisted}"
+    );
+    drop(first);
+
+    let mut next_config = config;
+    next_config.supervisor_invocation = SUPERVISOR_NEXT.to_string();
+    let mut second = h.coordinator(&next_config);
+    second.start().expect("restart");
+    assert_eq!(second.lifecycle_name(), "stopping");
+    second.tick();
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        fixed_unit_kills(&h.systemd.calls()).len(),
+        3,
+        "a restart inside the same kill window must not retransmit KillUnit"
+    );
+    assert_ne!(
+        second.record().phase,
+        "quarantined",
+        "the original C-R5 deadline still has time"
+    );
+    assert_eq!(group_target_starts(&h.systemd.calls()), 1);
+
+    h.clock.set(registration_ns + 401_000_000);
+    second.tick();
+    assert_eq!(second.record().phase, "quarantined");
+    assert_eq!(fixed_unit_kills(&h.systemd.calls()).len(), 3);
+    let stop = second
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.clone())
+        .expect("stop record");
+    assert_eq!(stop.kill_round, 1);
+    assert_eq!(stop.kill_attempts.len(), 3, "{:?}", stop.kill_attempts);
+    assert_eq!(group_target_starts(&h.systemd.calls()), 1);
+}
+
+#[test]
+fn verified_exit_timestamp_does_not_override_unproven_close_timing() {
+    let h = Harness::new("repair-exit-anchor-cannot-replace-unproven");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    let mut coordinator = h.coordinator(&config);
+    let group = h.launch(&mut coordinator);
+    let pipewire_invocation = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.member("luwe-audio-pipewire.service"))
+        .and_then(|member| member.invocation.clone())
+        .expect("recorded pipewire invocation");
+    h.clock.advance_ms(100);
+    let registration_ns = h.clock.now_ns();
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request(&new_id(), BOOT, &group, "close_unproven"),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    coordinator.tick();
+    assert_eq!(fixed_unit_stops(&h.systemd.calls()).len(), 3);
+
+    h.clock.advance_ms(50);
+    let mut state = inactive_unit("luwe-audio-pipewire.service");
+    state.invocation_id = Some(pipewire_invocation);
+    state.result = "exit-code".into();
+    state.exec_main_exit_monotonic = (registration_ns - 20_000_000) / 1_000;
+    h.systemd.set_unit(state);
+
+    h.clock.advance_ms(260);
+    coordinator.tick();
+    assert!(
+        fixed_unit_kills(&h.systemd.calls()).is_empty(),
+        "a real exit timestamp cannot replace an earlier unproven close"
+    );
+    let stop = coordinator
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.clone())
+        .expect("stop record");
+    assert_eq!(stop.timing.c_r5_deadline_ns, None, "{:?}", stop.timing);
+    assert_eq!(stop.timing.effective_kill_deadline_ns, None);
+    assert_eq!(stop.timing.close_source, "unproven");
+    assert!(!stop.timing.first_close_proven);
+    assert_eq!(stop.kill_attempts.len(), 3, "{:?}", stop.kill_attempts);
+    assert!(stop.kill_attempts.iter().all(|attempt| {
+        attempt.outcome == luwe_audio_supervisor::systemd::KillOutcome::NotIssued
+            && attempt.bytes_written == 0
+    }));
+}
+
+#[test]
+fn restart_without_registered_stop_does_not_authorize_kill_from_exit_timestamp() {
+    let h = Harness::new("repair-restart-no-stop-exit-anchor");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    let mut first = h.coordinator(&config);
+    let group = h.launch(&mut first);
+    let pipewire_invocation = first
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.member("luwe-audio-pipewire.service"))
+        .and_then(|member| member.invocation.clone())
+        .expect("recorded pipewire invocation");
+    drop(first);
+    h.clock.advance_ms(100);
+    let now = h.clock.now_ns();
+    let mut state = inactive_unit("luwe-audio-pipewire.service");
+    state.invocation_id = Some(pipewire_invocation);
+    state.result = "exit-code".into();
+    state.exec_main_exit_monotonic = (now - 100_000_000) / 1_000;
+    h.systemd.set_unit(state);
+
+    let mut next_config = config;
+    next_config.supervisor_invocation = SUPERVISOR_NEXT.to_string();
+    let mut second = h.coordinator(&next_config);
+    second.start().expect("restart");
+    second.tick();
+    let timing = second
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.as_ref())
+        .map(|stop| stop.timing.clone())
+        .expect("stop timing");
+    assert!(timing.close_issued_at_ns.is_none(), "{timing:?}");
+    assert_eq!(timing.close_source, "unproven");
+    assert!(!timing.first_close_proven);
+    assert_eq!(timing.c_r5_deadline_ns, None);
+    assert_eq!(timing.effective_kill_deadline_ns, None);
+
+    h.clock.advance_ms(310);
+    second.tick();
+    assert!(
+        fixed_unit_kills(&h.systemd.calls()).is_empty(),
+        "a restart without a registered stop must not derive a kill window from an exit timestamp"
+    );
+    assert_eq!(group_target_starts(&h.systemd.calls()), 1);
+    let stop = second
+        .record()
+        .group(&group)
+        .and_then(|entry| entry.stop.clone())
+        .expect("stop record");
+    assert!(
+        stop.kill_attempts.is_empty()
+            || stop.kill_attempts.iter().all(|attempt| {
+                attempt.outcome == luwe_audio_supervisor::systemd::KillOutcome::NotIssued
+                    && attempt.bytes_written == 0
+            })
+    );
+}
+
+#[test]
+fn recovery_requires_disposition_for_possibly_sent_old_kill_requests() {
+    let h = Harness::new("repair-disposition-recovery");
+    let disposition_path = h.root.join("kill-disposition.json");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    config.policy.kill_disposition.disposition_path = Some(disposition_path.clone());
+    let mut first = Coordinator::new(
+        config.clone(),
+        Arc::new(h.kernel.clone()),
+        Arc::new(h.systemd.clone()),
+    )
+    .expect("coordinator");
+    let old_group = h.launch(&mut first);
+    h.clock.advance_ms(100);
+    let registration_ns = h.clock.now_ns();
+    let close_issued_at_ns = registration_ns - 100_000_000;
+    let deadline_ns = close_issued_at_ns + 500_000_000;
+    let accepted = parse_response(&first.handle_request(
+        &stop_request_with_close_timing(
+            &new_id(),
+            BOOT,
+            &old_group,
+            "close_unproven",
+            close_issued_at_ns,
+            deadline_ns,
+        ),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    first.tick();
+    assert_eq!(fixed_unit_stops(&h.systemd.calls()).len(), 3);
+    h.clock.advance_ms(310);
+    first.tick();
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while fixed_unit_kills(&h.systemd.calls()).len() < 3 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "kill round did not dispatch"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    h.clock.set(deadline_ns + 1);
+    first.tick();
+    assert_eq!(first.lifecycle_name(), "quarantined");
+    let old_stop = first
+        .record()
+        .group(&old_group)
+        .and_then(|entry| entry.stop.clone())
+        .expect("old stop record");
+    assert_eq!(old_stop.kill_round, 1);
+    assert!(
+        old_stop.kill_attempts.iter().all(|attempt| {
+            attempt.outcome == luwe_audio_supervisor::systemd::KillOutcome::Committed
+        }),
+        "{:?}",
+        old_stop.kill_attempts
+    );
+    drop(first);
+    h.stop_group_units();
+
+    let mut second_config = config.clone();
+    second_config.supervisor_invocation = SUPERVISOR_NEXT.to_string();
+    let mut second = h.coordinator(&second_config);
+    second.start().expect("restart");
+    second.tick();
+    assert_eq!(
+        second.lifecycle_name(),
+        "quarantined",
+        "undisposed old kill requests must keep the start gate closed"
+    );
+    assert_eq!(second.record().phase, "quarantined");
+    assert_eq!(group_target_starts(&h.systemd.calls()), 1);
+    assert!(
+        second
+            .record()
+            .quarantine_reasons
+            .iter()
+            .any(|reason| reason.contains("not proven disposed")),
+        "{:?}",
+        second.record().quarantine_reasons
+    );
+
+    fs::write(
+        &disposition_path,
+        serde_json::to_vec(&serde_json::json!({
+            "source": "systemd-manager-disposition",
+            "boot": BOOT,
+            "group": old_group,
+            "observed_at_ns": h.clock.now_ns(),
+            "all_requests_disposed": false,
+        }))
+        .expect("serialize invalid disposition"),
+    )
+    .expect("write invalid disposition");
+    let mut third_config = config.clone();
+    third_config.supervisor_invocation = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3".to_string();
+    let mut third = h.coordinator(&third_config);
+    third.start().expect("restart");
+    third.tick();
+    assert_eq!(third.lifecycle_name(), "quarantined");
+    assert_eq!(group_target_starts(&h.systemd.calls()), 1);
+    assert!(
+        third
+            .record()
+            .quarantine_reasons
+            .iter()
+            .any(|reason| reason.contains("not proven disposed")),
+        "{:?}",
+        third.record().quarantine_reasons
+    );
+
+    fs::write(
+        &disposition_path,
+        serde_json::to_vec(&serde_json::json!({
+            "source": "systemd-manager-disposition",
+            "boot": BOOT,
+            "group": old_group,
+            "observed_at_ns": h.clock.now_ns(),
+            "all_requests_disposed": true,
+        }))
+        .expect("serialize valid disposition"),
+    )
+    .expect("write valid disposition");
+    let mut fourth_config = config;
+    fourth_config.supervisor_invocation = "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4".to_string();
+    let mut fourth = h.coordinator(&fourth_config);
+    fourth.start().expect("restart");
+    fourth.tick();
+    assert_eq!(fourth.lifecycle_name(), "launching");
+    assert_eq!(fourth.record().phase, "starting");
+    assert_eq!(group_target_starts(&h.systemd.calls()), 2);
+    let new_group = fourth.record().current_group.clone().expect("candidate");
+    assert_ne!(new_group, old_group);
+    let disposition = fourth
+        .record()
+        .group(&old_group)
+        .and_then(|entry| entry.kill_disposition.clone())
+        .expect("persisted disposition");
+    assert_eq!(disposition.source, "systemd-manager-disposition");
+    assert_eq!(disposition.boot, BOOT);
+    assert_eq!(disposition.group, old_group);
+    assert!(disposition.all_requests_disposed);
+}
+
+#[test]
+fn late_kill_diagnostics_persist_after_quarantine() {
+    let h = Harness::new("repair-late-kill-diagnostics");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 100;
+    config.policy.kill_window_ms = 400;
+    let gate = Gate::new();
+    let (tx, _rx) = mpsc::channel();
+    let manager = Arc::new(BlockingKill {
+        inner: h.systemd.clone(),
+        gate: gate.clone(),
+        finished: Mutex::new(tx),
+        deadlines: Mutex::new(Vec::new()),
+    });
+    let mut coordinator =
+        Coordinator::new(config, Arc::new(h.kernel.clone()), manager).expect("coordinator");
+    let group = h.launch(&mut coordinator);
+    h.clock.advance_ms(100);
+    let registration_ns = h.clock.now_ns();
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request_with_close_timing(
+            &new_id(),
+            BOOT,
+            &group,
+            "close_unproven",
+            registration_ns,
+            registration_ns + 500_000_000,
+        ),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    coordinator.tick();
+    assert_eq!(fixed_unit_stops(&h.systemd.calls()).len(), 3);
+
+    gate.set_blocked(true);
+    h.clock.advance_ms(110);
+    gate.wait_entered(Duration::from_secs(2));
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let persisted = read_json(&h.record_path());
+        let attempts = persisted["groups"][0]["stop"]["kill_attempts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if !attempts.is_empty() {
+            assert_eq!(attempts[0]["outcome"], "Pending", "{persisted}");
+            assert_eq!(attempts[0]["send_stage"], "not_started");
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "pending kill intent was not persisted before send: {persisted}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    h.clock.advance_ms(391);
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let persisted = read_json(&h.record_path());
+        if persisted["phase"] == "quarantined" {
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "watchdog did not persist quarantine while KillUnit was blocked: {persisted}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    gate.set_blocked(false);
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let persisted = read_json(&h.record_path());
+        let attempts = persisted["groups"][0]["stop"]["kill_attempts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if attempts.len() == 3
+            && attempts
+                .iter()
+                .all(|attempt| attempt["outcome"] != "Pending")
+        {
+            assert_eq!(persisted["phase"], "quarantined");
+            assert_eq!(persisted["groups"][0]["stop"]["status"], "quarantined");
+            assert!(attempts.iter().all(|attempt| {
+                attempt["attempt_id"]
+                    .as_str()
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false)
+            }));
+            break;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "late kill diagnostics were lost after quarantine: {persisted}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(group_target_starts(&h.systemd.calls()), 1);
+    assert!(fixed_unit_kills(&h.systemd.calls()).is_empty());
+}
+
+#[test]
+fn late_stop_units_return_does_not_roll_back_persisted_quarantine() {
+    let h = Harness::new("repair-late-stop-rollback");
+    let stop_gate = Gate::new();
+    let clock_gate = Gate::new();
+    clock_gate.set_blocked(true);
+    let kernel = Arc::new(GatedClockKernel::new(h.kernel.clone(), clock_gate.clone()));
+    let manager = Arc::new(BlockingStop {
+        inner: h.systemd.clone(),
+        gate: stop_gate.clone(),
+        clock_kernel: kernel.clone(),
+    });
+    let mut coordinator =
+        Coordinator::new(h.config.clone(), kernel.clone(), manager).expect("coordinator");
+    let group = h.launch(&mut coordinator);
+
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request(&new_id(), BOOT, &group, "close_unproven"),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+
+    stop_gate.set_blocked(true);
+    let handle = thread::spawn(move || {
+        coordinator.tick();
+        coordinator
+    });
+    stop_gate.wait_entered(Duration::from_secs(2));
+
+    h.clock.advance_ms(600);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let persisted = read_json(&h.record_path());
+        if persisted["phase"] == "quarantined" {
+            assert_eq!(persisted["groups"][0]["stop"]["status"], "quarantined");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watchdog did not persist quarantine while StopUnit was blocked: {persisted}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    stop_gate.set_blocked(false);
+    clock_gate.wait_entered(Duration::from_secs(2));
+    let persisted = read_json(&h.record_path());
+    assert_eq!(
+        persisted["phase"], "quarantined",
+        "a late StopUnit return must not rewrite the persisted quarantine: {persisted}"
+    );
+    assert_eq!(persisted["groups"][0]["stop"]["status"], "quarantined");
+
+    clock_gate.set_blocked(false);
+    let coordinator = handle.join().expect("tick thread");
+    assert_eq!(coordinator.lifecycle_name(), "quarantined");
+    let persisted = read_json(&h.record_path());
+    assert_eq!(persisted["phase"], "quarantined");
+    assert_eq!(persisted["groups"][0]["stop"]["status"], "quarantined");
+}
+
+#[test]
+fn rejected_requests_do_not_roll_back_persisted_quarantine() {
+    let h = Harness::new("repair-request-after-quarantine");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    let mut coordinator = h.coordinator(&config);
+    let group = h.launch(&mut coordinator);
+
+    let request_id = new_id();
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request(&request_id, BOOT, &group, "close_unproven"),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+
+    h.clock.advance_ms(600);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let persisted = read_json(&h.record_path());
+        if persisted["phase"] == "quarantined" {
+            assert_eq!(persisted["groups"][0]["stop"]["status"], "quarantined");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watchdog did not persist quarantine before rejected requests: {persisted}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let admission = parse_response(&coordinator.handle_request(
+        &admission_request(&new_id(), BOOT, &group),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(admission["status"], "blocked", "{admission}");
+    assert_eq!(admission["code"], ERR_AUTHORITY_UNAVAILABLE, "{admission}");
+    let persisted = read_json(&h.record_path());
+    assert_eq!(
+        persisted["phase"], "quarantined",
+        "rejected admission audit must not roll back persisted quarantine: {persisted}"
+    );
+    assert_eq!(persisted["groups"][0]["stop"]["status"], "quarantined");
+
+    let conflict = parse_response(&coordinator.handle_request(
+        &stop_request(&request_id, BOOT, &group, "graph_failed"),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(conflict["status"], "error", "{conflict}");
+    assert_eq!(conflict["code"], ERR_CONFLICT, "{conflict}");
+    let persisted = read_json(&h.record_path());
+    assert_eq!(
+        persisted["phase"], "quarantined",
+        "conflict audit must not roll back persisted quarantine: {persisted}"
+    );
+    assert_eq!(persisted["groups"][0]["stop"]["status"], "quarantined");
+    assert!(persisted["current_group"].is_null(), "{persisted}");
+}
+
+#[test]
+fn watchdog_persists_quarantine_at_exact_deadline_without_another_clock_sample() {
+    let h = Harness::new("repair-exact-deadline");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    assert_eq!(config.policy.quarantine_deadline_window_ms(), 500);
+
+    let gate = Gate::new();
+    let manager = Arc::new(BlockingJobs {
+        inner: h.systemd.clone(),
+        gate: gate.clone(),
+    });
+    let late_sample_gate = Gate::new();
+    late_sample_gate.set_blocked(true);
+    let kernel = Arc::new(ExactDeadlineProbeKernel::new(
+        h.kernel.clone(),
+        late_sample_gate.clone(),
+    ));
+    let mut coordinator = Coordinator::new(config, kernel.clone(), manager).expect("coordinator");
+    let group = h.launch(&mut coordinator);
+    kernel.arm_deadline(h.clock.now_ns() + 500_000_000);
+
+    let request_id = new_id();
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request(&request_id, BOOT, &group, "close_unproven"),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+
+    gate.set_blocked(true);
+    let handle = thread::spawn(move || {
+        coordinator.tick();
+        coordinator
+    });
+    gate.wait_entered(Duration::from_secs(2));
+    h.clock.advance_ms(500);
+
+    let wait_until = Instant::now() + Duration::from_secs(2);
+    loop {
+        assert!(
+            !late_sample_gate.is_entered(),
+            "watchdog left the exact deadline pending and sampled the clock again before quarantining"
+        );
+        let persisted = read_json(&h.record_path());
+        if persisted["phase"] == "quarantined" {
+            assert!(persisted["current_group"].is_null(), "{persisted}");
+            assert_eq!(persisted["groups"][0]["group"], group);
+            assert_eq!(persisted["groups"][0]["phase"], "quarantined");
+            assert_eq!(persisted["groups"][0]["stop"]["status"], "quarantined");
+            break;
+        }
+        assert!(
+            Instant::now() < wait_until,
+            "watchdog did not persist quarantine at the exact shared deadline: {persisted}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let samples = kernel.samples_at_deadline.load(Ordering::SeqCst);
+    assert!(
+        (2..=3).contains(&samples),
+        "quarantine at the exact deadline may stamp the record once, not wait for another poll; saw {samples} samples"
+    );
+    assert!(!late_sample_gate.is_entered());
+    assert!(
+        !handle.is_finished(),
+        "the serial loop should still be blocked in list_jobs"
+    );
+    kernel.disarm_deadline();
+    gate.set_blocked(false);
+    let coordinator = handle.join().expect("tick thread");
+    assert_eq!(coordinator.lifecycle_name(), "quarantined");
+    assert_eq!(coordinator.record().phase, "quarantined");
+}
+
+#[test]
+fn closure_proven_at_the_exact_deadline_still_settles_stopped() {
+    let h = Harness::new("repair-exact-deadline-closure");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 300;
+    config.policy.kill_window_ms = 200;
+    assert_eq!(config.policy.quarantine_deadline_window_ms(), 500);
+
+    let kernel = Arc::new(WatchdogFrozenKernel::new(
+        h.kernel.clone(),
+        thread::current().id(),
+    ));
+    let mut coordinator =
+        Coordinator::new(config, kernel.clone(), Arc::new(h.systemd.clone())).expect("coordinator");
+    let group = h.launch(&mut coordinator);
+    kernel.freeze_watchdog(h.clock.now_ns());
+
+    let request_id = new_id();
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request(&request_id, BOOT, &group, "close_unproven"),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    coordinator.tick();
+    h.stop_group_units();
+    h.clock.advance_ms(500);
+    coordinator.tick();
+
+    assert_eq!(coordinator.lifecycle_name(), "stopped");
+    assert_eq!(coordinator.record().phase, "stopped");
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert_eq!(entry.phase, "stopped");
+    let stop = entry.stop.as_ref().expect("stop record");
+    assert_eq!(stop.request_id, request_id);
+    assert_eq!(stop.status, "stopped");
+    assert!(stop.result_reasons.is_empty(), "{:?}", stop.result_reasons);
+}
+
+#[test]
+fn kill_adapter_does_not_commit_after_remaining_budget_expires() {
+    fn run_case(label: &str, commit_in_window: bool) {
+        let h = Harness::new(label);
+        let mut config = h.config.clone();
+        config.policy.stop_window_ms = 10;
+        config.policy.kill_window_ms = 40;
+        let gate = Gate::new();
+        let (tx, rx) = mpsc::channel();
+        let manager = Arc::new(BlockingKill {
+            inner: h.systemd.clone(),
+            gate: gate.clone(),
+            finished: Mutex::new(tx),
+            deadlines: Mutex::new(Vec::new()),
+        });
+        let mut coordinator = Coordinator::new(config, Arc::new(h.kernel.clone()), manager.clone())
+            .expect("coordinator");
+        let group = h.launch(&mut coordinator);
+
+        let close_issued_at_ns = h.clock.now_ns();
+        let expected_deadline_ns = h.clock.now_ns() + 50_000_000;
+        let accepted = parse_response(&coordinator.handle_request(
+            &stop_request_with_close_timing(
+                &new_id(),
+                BOOT,
+                &group,
+                "close_unproven",
+                close_issued_at_ns,
+                close_issued_at_ns + 500_000_000,
+            ),
+            h.audiod_peer(),
+            Some(h.audiod_peer()),
+        ));
+        assert_eq!(accepted["status"], "accepted", "{accepted}");
+        coordinator.tick();
+
+        gate.set_blocked(true);
+        h.clock.advance_ms(10);
+        gate.wait_entered(Duration::from_secs(2));
+        if commit_in_window {
+            gate.set_blocked(false);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            for _ in 0..3 {
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("kill adapter did not return in the window");
+            }
+            assert_eq!(fixed_unit_kills(&h.systemd.calls()).len(), 3);
+        } else {
+            thread::sleep(Duration::from_millis(70));
+            h.clock.advance_ms(100);
+            gate.set_blocked(false);
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("blocked kill adapter did not finish");
+            thread::sleep(Duration::from_millis(30));
+            assert!(
+                fixed_unit_kills(&h.systemd.calls()).is_empty(),
+                "a kill adapter that crosses its remaining budget before commit must not signal"
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let persisted = read_json(&h.record_path());
+                if persisted["phase"] == "quarantined" {
+                    assert_eq!(persisted["groups"][0]["stop"]["status"], "quarantined");
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "watchdog did not record quarantine after the kill deadline: {persisted}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let deadlines = manager.deadlines.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            deadlines.len(),
+            if commit_in_window { 3 } else { 1 },
+            "{deadlines:?}"
+        );
+        assert!(
+            deadlines.iter().all(|deadline| *deadline == expected_deadline_ns),
+            "the adapter must receive the original absolute kill deadline {expected_deadline_ns}, got {deadlines:?}"
+        );
+    }
+
+    run_case("repair-kill-adapter-in-window", true);
+    run_case("repair-kill-adapter-late", false);
 }
 
 #[test]
@@ -1174,8 +2822,18 @@ fn blocked_closure_capture_quarantines_at_the_c_r5_deadline_without_new_generati
 #[test]
 fn supervisor_restart_recovers_from_quarantine_after_residue_clears() {
     let h = Harness::new("repair-quarantine-recovery");
-    let mut first = h.coordinator(&h.config);
+    let kernel = Arc::new(WatchdogFrozenKernel::new(
+        h.kernel.clone(),
+        thread::current().id(),
+    ));
+    let mut first = Coordinator::new(
+        h.config.clone(),
+        kernel.clone(),
+        Arc::new(h.systemd.clone()),
+    )
+    .expect("coordinator");
     let old_group = h.launch(&mut first);
+    kernel.freeze_watchdog(h.clock.now_ns());
     h.kernel.set_alsa(vec![
         open_substream(0, 0, 0, "playback", PIPEWIRE_PID),
         closed_substream(0, 0, 0, "capture"),
@@ -1348,7 +3006,7 @@ fn supervisor_restart_seals_stale_gate_and_waits_for_old_evidence() {
     assert_eq!(second.lifecycle_name(), "stopping");
 
     h.stop_group_units();
-    h.clock.advance_ms(60);
+    h.clock.advance_ms(50);
     second.tick();
     assert_eq!(second.lifecycle_name(), "launching");
     assert_eq!(group_target_starts(&h.systemd.calls()), 2);
@@ -2380,6 +4038,10 @@ impl Gate {
         self.block_cv.notify_all();
     }
 
+    fn is_entered(&self) -> bool {
+        *self.entered.lock().unwrap()
+    }
+
     fn wait_entered(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let mut entered = self.entered.lock().unwrap();
@@ -2488,6 +4150,203 @@ impl SystemdManager for BlockingShowUnit {
 
     fn last_invocation_id(&self, unit: &str) -> Option<String> {
         self.inner.last_invocation_id(unit)
+    }
+}
+
+struct BlockingStop {
+    inner: FakeSystemd,
+    gate: Arc<Gate>,
+    clock_kernel: Arc<GatedClockKernel>,
+}
+
+impl SystemdManager for BlockingStop {
+    fn show_unit(&self, unit: &str) -> Result<UnitState, String> {
+        self.inner.show_unit(unit)
+    }
+
+    fn list_jobs(&self) -> Result<Vec<JobEntry>, String> {
+        self.inner.list_jobs()
+    }
+
+    fn start_unit(&self, unit: &str) -> Result<(), String> {
+        self.inner.start_unit(unit)
+    }
+
+    fn stop_unit(&self, unit: &str) -> Result<(), String> {
+        self.inner.stop_unit(unit)
+    }
+
+    fn stop_units(&self, units: &[String]) -> Vec<(String, Result<(), String>)> {
+        self.gate.enter_and_wait();
+        self.clock_kernel.arm_for_current_thread();
+        self.inner.stop_units(units)
+    }
+
+    fn kill_unit(&self, unit: &str, signal: &str) -> Result<(), String> {
+        self.inner.kill_unit(unit, signal)
+    }
+
+    fn unit_was_started_this_boot(&self, unit: &str) -> Result<bool, String> {
+        self.inner.unit_was_started_this_boot(unit)
+    }
+
+    fn unit_has_journal_activity(&self, unit: &str) -> Result<bool, String> {
+        self.inner.unit_has_journal_activity(unit)
+    }
+
+    fn last_invocation_id(&self, unit: &str) -> Option<String> {
+        self.inner.last_invocation_id(unit)
+    }
+}
+
+struct BlockingKill {
+    inner: FakeSystemd,
+    gate: Arc<Gate>,
+    finished: Mutex<mpsc::Sender<()>>,
+    deadlines: Mutex<Vec<u64>>,
+}
+
+impl SystemdManager for BlockingKill {
+    fn show_unit(&self, unit: &str) -> Result<UnitState, String> {
+        self.inner.show_unit(unit)
+    }
+
+    fn list_jobs(&self) -> Result<Vec<JobEntry>, String> {
+        self.inner.list_jobs()
+    }
+
+    fn start_unit(&self, unit: &str) -> Result<(), String> {
+        self.inner.start_unit(unit)
+    }
+
+    fn stop_unit(&self, unit: &str) -> Result<(), String> {
+        self.inner.stop_unit(unit)
+    }
+
+    fn kill_unit(&self, unit: &str, signal: &str) -> Result<(), String> {
+        self.inner.kill_unit(unit, signal)
+    }
+
+    fn kill_unit_within(
+        &self,
+        unit: &str,
+        signal: &str,
+        deadline_ns: Option<u64>,
+        now_ns: &dyn Fn() -> u64,
+    ) -> KillSubmission {
+        let Some(deadline_ns) = deadline_ns else {
+            return KillSubmission::not_issued("verified kill deadline is unavailable");
+        };
+        self.deadlines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(deadline_ns);
+        self.gate.enter_and_wait();
+        let result = if now_ns() >= deadline_ns {
+            KillSubmission::expired("verified deadline expired before any byte was written")
+        } else {
+            match self.inner.kill_unit(unit, signal) {
+                Ok(()) => KillSubmission::committed("fake_manager", now_ns()),
+                Err(error) => KillSubmission::unconfirmed(error),
+            }
+        };
+        let _ = self
+            .finished
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(());
+        result
+    }
+
+    fn unit_was_started_this_boot(&self, unit: &str) -> Result<bool, String> {
+        self.inner.unit_was_started_this_boot(unit)
+    }
+
+    fn unit_has_journal_activity(&self, unit: &str) -> Result<bool, String> {
+        self.inner.unit_has_journal_activity(unit)
+    }
+
+    fn last_invocation_id(&self, unit: &str) -> Option<String> {
+        self.inner.last_invocation_id(unit)
+    }
+}
+
+struct GatedClockKernel {
+    inner: FakeKernelView,
+    clock_gate: Arc<Gate>,
+    armed_thread: Mutex<Option<ThreadId>>,
+    clock_calls: AtomicUsize,
+}
+
+impl GatedClockKernel {
+    fn new(inner: FakeKernelView, clock_gate: Arc<Gate>) -> Self {
+        Self {
+            inner,
+            clock_gate,
+            armed_thread: Mutex::new(None),
+            clock_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn arm_for_current_thread(&self) {
+        *self.armed_thread.lock().unwrap() = Some(thread::current().id());
+        self.clock_calls.store(0, Ordering::SeqCst);
+    }
+}
+
+impl KernelView for GatedClockKernel {
+    fn boot_id(&self) -> Result<String, String> {
+        self.inner.boot_id()
+    }
+
+    fn monotonic_now_ns(&self) -> u64 {
+        if *self.armed_thread.lock().unwrap() == Some(thread::current().id()) {
+            let call = self.clock_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call >= 2 {
+                self.clock_gate.enter_and_wait();
+            }
+        }
+        self.inner.monotonic_now_ns()
+    }
+
+    fn process_start_time(&self, pid: u32) -> Option<u64> {
+        self.inner.process_start_time(pid)
+    }
+
+    fn process_comm(&self, pid: u32) -> Option<String> {
+        self.inner.process_comm(pid)
+    }
+
+    fn process_environ(&self, pid: u32) -> Option<BTreeMap<String, String>> {
+        self.inner.process_environ(pid)
+    }
+
+    fn process_cgroup(&self, pid: u32) -> Option<String> {
+        self.inner.process_cgroup(pid)
+    }
+
+    fn all_pids(&self) -> Result<Vec<u32>, String> {
+        self.inner.all_pids()
+    }
+
+    fn cgroup_populated(&self, cgroup: &str) -> Result<Option<u64>, String> {
+        self.inner.cgroup_populated(cgroup)
+    }
+
+    fn cgroup_procs(&self, cgroup: &str) -> Result<Vec<u32>, String> {
+        self.inner.cgroup_procs(cgroup)
+    }
+
+    fn alsa_substreams(&self) -> Result<Vec<AlsaSubstream>, String> {
+        self.inner.alsa_substreams()
+    }
+
+    fn process_fds(&self, pid: u32) -> Result<Vec<FdEntry>, String> {
+        self.inner.process_fds(pid)
+    }
+
+    fn unix_sockets(&self) -> Result<Vec<UnixSocket>, String> {
+        self.inner.unix_sockets()
     }
 }
 
@@ -2910,6 +4769,90 @@ struct WatchdogFrozenKernel {
     frozen_ns: AtomicU64,
 }
 
+struct ExactDeadlineProbeKernel {
+    inner: Arc<dyn KernelView>,
+    deadline_ns: AtomicU64,
+    samples_at_deadline: AtomicUsize,
+    late_sample_gate: Arc<Gate>,
+}
+
+impl ExactDeadlineProbeKernel {
+    fn new(inner: impl KernelView + 'static, late_sample_gate: Arc<Gate>) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            deadline_ns: AtomicU64::new(0),
+            samples_at_deadline: AtomicUsize::new(0),
+            late_sample_gate,
+        }
+    }
+
+    fn arm_deadline(&self, deadline_ns: u64) {
+        self.deadline_ns.store(deadline_ns, Ordering::SeqCst);
+    }
+
+    fn disarm_deadline(&self) {
+        self.deadline_ns.store(0, Ordering::SeqCst);
+    }
+}
+
+impl KernelView for ExactDeadlineProbeKernel {
+    fn boot_id(&self) -> Result<String, String> {
+        self.inner.boot_id()
+    }
+
+    fn monotonic_now_ns(&self) -> u64 {
+        let now = self.inner.monotonic_now_ns();
+        let deadline_ns = self.deadline_ns.load(Ordering::SeqCst);
+        if deadline_ns > 0 && now >= deadline_ns {
+            let sample = self.samples_at_deadline.fetch_add(1, Ordering::SeqCst) + 1;
+            if sample >= 4 {
+                self.late_sample_gate.enter_and_wait();
+            }
+        }
+        now
+    }
+
+    fn process_start_time(&self, pid: u32) -> Option<u64> {
+        self.inner.process_start_time(pid)
+    }
+
+    fn process_comm(&self, pid: u32) -> Option<String> {
+        self.inner.process_comm(pid)
+    }
+
+    fn process_environ(&self, pid: u32) -> Option<BTreeMap<String, String>> {
+        self.inner.process_environ(pid)
+    }
+
+    fn process_cgroup(&self, pid: u32) -> Option<String> {
+        self.inner.process_cgroup(pid)
+    }
+
+    fn all_pids(&self) -> Result<Vec<u32>, String> {
+        self.inner.all_pids()
+    }
+
+    fn cgroup_populated(&self, cgroup: &str) -> Result<Option<u64>, String> {
+        self.inner.cgroup_populated(cgroup)
+    }
+
+    fn cgroup_procs(&self, cgroup: &str) -> Result<Vec<u32>, String> {
+        self.inner.cgroup_procs(cgroup)
+    }
+
+    fn alsa_substreams(&self) -> Result<Vec<AlsaSubstream>, String> {
+        self.inner.alsa_substreams()
+    }
+
+    fn process_fds(&self, pid: u32) -> Result<Vec<FdEntry>, String> {
+        self.inner.process_fds(pid)
+    }
+
+    fn unix_sockets(&self) -> Result<Vec<UnixSocket>, String> {
+        self.inner.unix_sockets()
+    }
+}
+
 impl WatchdogFrozenKernel {
     fn new(inner: impl KernelView + 'static, observer: ThreadId) -> Self {
         Self {
@@ -3073,8 +5016,16 @@ fn stop_seal_and_watchdog_stay_bounded_when_manager_hangs() {
     let group = h.launch(&mut coordinator);
 
     gate.set_blocked(true);
+    let close_issued_at_ns = h.clock.now_ns();
     let accepted = parse_response(&coordinator.handle_request(
-        &stop_request(&new_id(), BOOT, &group, "close_unproven"),
+        &stop_request_with_close_timing(
+            &new_id(),
+            BOOT,
+            &group,
+            "close_unproven",
+            close_issued_at_ns,
+            close_issued_at_ns + 500_000_000,
+        ),
         h.audiod_peer(),
         Some(h.audiod_peer()),
     ));
@@ -3131,8 +5082,18 @@ fn stop_seal_and_watchdog_stay_bounded_when_manager_hangs() {
 #[test]
 fn active_snapshot_records_listener_and_group_server_sockets() {
     let h = Harness::new("repair-connections");
-    let mut coordinator = h.coordinator(&h.config);
+    let kernel = Arc::new(WatchdogFrozenKernel::new(
+        h.kernel.clone(),
+        thread::current().id(),
+    ));
+    let mut coordinator = Coordinator::new(
+        h.config.clone(),
+        kernel.clone(),
+        Arc::new(h.systemd.clone()),
+    )
+    .expect("coordinator");
     let group = h.launch(&mut coordinator);
+    kernel.freeze_watchdog(h.clock.now_ns());
     let endpoint = h.config.root.join("pipewire-0");
     let endpoint_string = endpoint.to_string_lossy().into_owned();
     h.kernel.set_unix_sockets(vec![
@@ -3240,7 +5201,7 @@ fn durable_record_path_matches_scripts_and_survives_supervisor_restart() {
     assert_eq!(accepted["status"], "accepted");
     coordinator.tick();
     h.stop_group_units();
-    h.clock.advance_ms(60);
+    h.clock.advance_ms(50);
     coordinator.tick();
     assert_eq!(coordinator.lifecycle_name(), "stopped");
 
@@ -3302,4 +5263,589 @@ fn durable_record_path_matches_scripts_and_survives_supervisor_restart() {
         assert!(stdout.contains(&stop_id), "{stdout}");
         assert!(stdout.contains("\"status\": \"stopped\""), "{stdout}");
     }
+}
+
+struct OrderRecording {
+    inner: FakeSystemd,
+    events: Mutex<Vec<String>>,
+}
+
+impl OrderRecording {
+    fn new(inner: FakeSystemd) -> Self {
+        Self {
+            inner,
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record(&self, event: String) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+
+    fn clear(&self) {
+        self.events.lock().unwrap().clear();
+    }
+}
+
+impl SystemdManager for OrderRecording {
+    fn show_unit(&self, unit: &str) -> Result<UnitState, String> {
+        self.record(format!("show:{unit}"));
+        self.inner.show_unit(unit)
+    }
+
+    fn show_units(&self, units: &[String]) -> BTreeMap<String, Result<UnitState, String>> {
+        self.record("show_units".into());
+        units
+            .iter()
+            .map(|unit| (unit.clone(), self.show_unit(unit)))
+            .collect()
+    }
+
+    fn list_jobs(&self) -> Result<Vec<JobEntry>, String> {
+        self.record("list_jobs".into());
+        self.inner.list_jobs()
+    }
+
+    fn start_unit(&self, unit: &str) -> Result<(), String> {
+        self.inner.start_unit(unit)
+    }
+
+    fn stop_unit(&self, unit: &str) -> Result<(), String> {
+        self.record(format!("stop:{unit}"));
+        self.inner.stop_unit(unit)
+    }
+
+    fn stop_units(&self, units: &[String]) -> Vec<(String, Result<(), String>)> {
+        self.record("stop_units".into());
+        units
+            .iter()
+            .map(|unit| (unit.clone(), self.stop_unit(unit)))
+            .collect()
+    }
+
+    fn kill_unit(&self, unit: &str, signal: &str) -> Result<(), String> {
+        self.inner.kill_unit(unit, signal)
+    }
+
+    fn unit_was_started_this_boot(&self, unit: &str) -> Result<bool, String> {
+        self.inner.unit_was_started_this_boot(unit)
+    }
+
+    fn unit_has_journal_activity(&self, unit: &str) -> Result<bool, String> {
+        self.inner.unit_has_journal_activity(unit)
+    }
+
+    fn last_invocation_id(&self, unit: &str) -> Option<String> {
+        self.inner.last_invocation_id(unit)
+    }
+}
+
+#[test]
+fn stop_is_issued_before_job_and_cgroup_evidence_reads() {
+    let h = Harness::new("repair-stop-before-jobs");
+    let manager = Arc::new(OrderRecording::new(h.systemd.clone()));
+    let mut coordinator = Coordinator::new(
+        h.config.clone(),
+        Arc::new(h.kernel.clone()),
+        manager.clone(),
+    )
+    .expect("coordinator");
+    let group = h.launch(&mut coordinator);
+    manager.clear();
+
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request(&new_id(), BOOT, &group, "close_unproven"),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    coordinator.tick();
+
+    let events = manager.events();
+    let stop_index = events
+        .iter()
+        .position(|event| event == "stop_units")
+        .unwrap_or_else(|| panic!("StopUnit was not issued: {events:?}"));
+    let jobs_index = events
+        .iter()
+        .position(|event| event == "list_jobs")
+        .unwrap_or_else(|| panic!("list_jobs was not called: {events:?}"));
+    assert!(
+        stop_index < jobs_index,
+        "StopUnit must be issued before job evidence: {events:?}"
+    );
+    let stops = fixed_unit_stops(&h.systemd.calls());
+    assert_eq!(stops.len(), 3, "{stops:?}");
+}
+
+#[test]
+fn launch_failure_adopts_and_stops_active_members_on_the_same_tick() {
+    let h = Harness::new("repair-adopt-same-tick");
+    let mut coordinator = h.coordinator(&h.config);
+    coordinator.start().expect("start");
+    let group = coordinator
+        .record()
+        .current_group
+        .clone()
+        .expect("candidate group");
+
+    let audiod_invocation = new_id();
+    let env = h.process_env(&group, SUPERVISOR, &audiod_invocation);
+    h.systemd
+        .activate(AUDIOD_UNIT, &audiod_invocation, AUDIOD_PID, CGROUP_AUDIOD);
+    h.kernel
+        .add_process(AUDIOD_PID, 100, "luwe-audiod", env, CGROUP_AUDIOD);
+    h.kernel.set_cgroup(CGROUP_AUDIOD, 1, vec![AUDIOD_PID]);
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    assert_eq!(coordinator.lifecycle_name(), "launching");
+
+    // The graph members become active without being captured by tick_launch.
+    let pipewire_invocation = new_id();
+    let pipewire_env = h.process_env(&group, SUPERVISOR, &pipewire_invocation);
+    h.systemd.activate(
+        "luwe-audio-pipewire.service",
+        &pipewire_invocation,
+        PIPEWIRE_PID,
+        CGROUP_PIPEWIRE,
+    );
+    h.kernel
+        .add_process(PIPEWIRE_PID, 200, "pipewire", pipewire_env, CGROUP_PIPEWIRE);
+    h.kernel.set_cgroup(CGROUP_PIPEWIRE, 1, vec![PIPEWIRE_PID]);
+    let wireplumber_invocation = new_id();
+    let wireplumber_env = h.process_env(&group, SUPERVISOR, &wireplumber_invocation);
+    h.systemd.activate(
+        "luwe-audio-wireplumber.service",
+        &wireplumber_invocation,
+        WIREPLUMBER_PID,
+        CGROUP_WIREPLUMBER,
+    );
+    h.kernel.add_process(
+        WIREPLUMBER_PID,
+        300,
+        "wireplumber",
+        wireplumber_env,
+        CGROUP_WIREPLUMBER,
+    );
+    h.kernel
+        .set_cgroup(CGROUP_WIREPLUMBER, 1, vec![WIREPLUMBER_PID]);
+
+    // A member failure during launch starts the stop while the graph members
+    // are still unrecorded.
+    h.systemd.fail_activation(AUDIOD_UNIT, "exit-code");
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    assert_eq!(coordinator.lifecycle_name(), "stopping");
+
+    coordinator.tick();
+    let stops = fixed_unit_stops(&h.systemd.calls());
+    assert!(
+        stops.contains(&"luwe-audio-pipewire.service".to_string()),
+        "adopted pipewire must be stopped on the same tick: {stops:?}"
+    );
+    assert!(
+        stops.contains(&"luwe-audio-wireplumber.service".to_string()),
+        "adopted wireplumber must be stopped on the same tick: {stops:?}"
+    );
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert!(entry
+        .member("luwe-audio-pipewire.service")
+        .map(|member| member.started)
+        .unwrap_or(false));
+    assert!(entry
+        .member("luwe-audio-wireplumber.service")
+        .map(|member| member.started)
+        .unwrap_or(false));
+    assert!(
+        !entry
+            .notes
+            .iter()
+            .any(|note| note.contains("unrecorded active instance")),
+        "{:?}",
+        entry.notes
+    );
+}
+
+#[test]
+fn quarantined_stop_does_not_issue_sigkill_after_the_effective_deadline() {
+    let h = Harness::new("repair-quarantine-escalation");
+    let mut config = h.config.clone();
+    config.policy.stop_window_ms = 800;
+    config.policy.kill_window_ms = 200;
+    assert_eq!(config.policy.quarantine_deadline_window_ms(), 500);
+    let mut coordinator = h.coordinator(&config);
+    let group = h.launch(&mut coordinator);
+
+    let registration_ns = h.clock.now_ns();
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request_with_close_timing(
+            &new_id(),
+            BOOT,
+            &group,
+            "close_unproven",
+            registration_ns,
+            registration_ns + 500_000_000,
+        ),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted", "{accepted}");
+    coordinator.tick();
+    assert_eq!(fixed_unit_stops(&h.systemd.calls()).len(), 3);
+    assert!(fixed_unit_kills(&h.systemd.calls()).is_empty());
+
+    h.clock.advance_ms(520);
+    coordinator.tick();
+    assert_eq!(coordinator.lifecycle_name(), "quarantined");
+    assert_eq!(coordinator.record().phase, "quarantined");
+    let entry = coordinator.record().group(&group).expect("group record");
+    let stop = entry.stop.as_ref().expect("stop record");
+    assert_eq!(stop.status, "quarantined");
+    assert_eq!(
+        stop.timing.effective_kill_deadline_ns,
+        Some(registration_ns + 500_000_000),
+        "the C-R5 500 ms deadline must bound the kill window"
+    );
+    assert!(stop
+        .result_reasons
+        .iter()
+        .any(|reason| reason.contains("quarantine deadline")));
+    assert!(
+        fixed_unit_kills(&h.systemd.calls()).is_empty(),
+        "SIGKILL must wait for the declared stop window"
+    );
+
+    h.clock.advance_ms(290);
+    coordinator.tick();
+    assert!(
+        fixed_unit_kills(&h.systemd.calls()).is_empty(),
+        "the expired C-R5 deadline must not grant a new SIGKILL send budget"
+    );
+
+    h.stop_group_units();
+    h.clock.advance_ms(20);
+    coordinator.tick();
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert_eq!(entry.phase, "quarantined");
+    assert_eq!(
+        entry.stop.as_ref().map(|stop| stop.status.as_str()),
+        Some("quarantined"),
+        "a quarantined stop must stay quarantined"
+    );
+}
+
+#[test]
+fn active_snapshot_prunes_channels_after_sockets_close() {
+    let h = Harness::new("repair-channel-prune");
+    let mut coordinator = h.coordinator(&h.config);
+    let group = h.launch(&mut coordinator);
+    let endpoint = h.config.root.join("pipewire-0");
+    let endpoint_string = endpoint.to_string_lossy().into_owned();
+    h.kernel.set_unix_sockets(vec![
+        listener_socket(9101, &endpoint_string),
+        anonymous_socket(9103),
+    ]);
+    h.kernel
+        .set_process_fds(PIPEWIRE_PID, vec!["socket:[9103]".into()]);
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert_eq!(entry.channels.len(), 2, "{:?}", entry.channels);
+
+    h.kernel.set_unix_sockets(Vec::new());
+    h.kernel.set_process_fds(PIPEWIRE_PID, Vec::new());
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert!(
+        entry.channels.is_empty(),
+        "closed channels must not accumulate in the protected record: {:?}",
+        entry.channels
+    );
+
+    h.kernel.set_unix_sockets(vec![
+        listener_socket(9101, &endpoint_string),
+        anonymous_socket(9103),
+    ]);
+    h.kernel
+        .set_process_fds(PIPEWIRE_PID, vec!["socket:[9103]".into()]);
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert_eq!(entry.channels.len(), 2, "{:?}", entry.channels);
+
+    h.kernel.set_unix_sockets(Vec::new());
+    h.kernel.state().unreadable_fd_pids.insert(PIPEWIRE_PID);
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert_eq!(
+        entry.channels.len(),
+        2,
+        "channels that could not be verified closed this round must stay recorded: {:?}",
+        entry.channels
+    );
+
+    h.kernel.state().unreadable_fd_pids.remove(&PIPEWIRE_PID);
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert!(
+        entry.channels.is_empty(),
+        "verifiable closure must still prune dead channels: {:?}",
+        entry.channels
+    );
+}
+
+#[test]
+fn active_snapshot_keeps_recorded_server_socket_still_held_outside_group() {
+    let h = Harness::new("repair-channel-outside-holder");
+    let kernel = Arc::new(WatchdogFrozenKernel::new(
+        h.kernel.clone(),
+        thread::current().id(),
+    ));
+    let mut coordinator = Coordinator::new(
+        h.config.clone(),
+        kernel.clone(),
+        Arc::new(h.systemd.clone()),
+    )
+    .expect("coordinator");
+    let group = h.launch(&mut coordinator);
+    kernel.freeze_watchdog(h.clock.now_ns());
+    let endpoint = h.config.root.join("pipewire-0");
+    let endpoint_string = endpoint.to_string_lossy().into_owned();
+    h.kernel.set_unix_sockets(vec![
+        listener_socket(9101, &endpoint_string),
+        anonymous_socket(9103),
+    ]);
+    h.kernel
+        .set_process_fds(PIPEWIRE_PID, vec!["socket:[9103]".into()]);
+    h.clock.advance_ms(10);
+    coordinator.tick();
+
+    h.kernel.set_process_fds(PIPEWIRE_PID, Vec::new());
+    h.kernel.add_process(
+        800,
+        101,
+        "leaked-bridge",
+        BTreeMap::new(),
+        "/system.slice/escaped.scope",
+    );
+    h.kernel.set_process_fds(800, vec!["socket:[9103]".into()]);
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert!(
+        entry
+            .channels
+            .iter()
+            .any(|channel| channel.inode == Some(9103)),
+        "an old server socket still present in the kernel table must stay recorded: {:?}",
+        entry.channels
+    );
+
+    let accepted = parse_response(&coordinator.handle_request(
+        &stop_request(&new_id(), BOOT, &group, "close_unproven"),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert_eq!(accepted["status"], "accepted");
+    coordinator.tick();
+    h.stop_units(&[
+        AUDIOD_UNIT,
+        "luwe-audio-pipewire.service",
+        "luwe-audio-wireplumber.service",
+    ]);
+    h.kernel.remove_process(AUDIOD_PID);
+    h.kernel.remove_process(PIPEWIRE_PID);
+    h.kernel.remove_process(WIREPLUMBER_PID);
+    h.systemd.clear_jobs();
+    h.kernel.set_alsa(vec![
+        closed_substream(0, 0, 0, "playback"),
+        closed_substream(0, 0, 0, "capture"),
+    ]);
+    h.kernel.set_unix_sockets(vec![anonymous_socket(9103)]);
+    h.clock.advance_ms(60);
+    coordinator.tick();
+
+    assert_eq!(coordinator.lifecycle_name(), "quarantined");
+    let entry = coordinator.record().group(&group).expect("group record");
+    let reasons = &entry.stop.as_ref().expect("stop record").result_reasons;
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.contains("server/bridge socket")),
+        "{reasons:?}"
+    );
+    let admission = parse_response(&coordinator.handle_request(
+        &admission_request(&new_id(), BOOT, &group),
+        h.audiod_peer(),
+        Some(h.audiod_peer()),
+    ));
+    assert!(
+        admission["status"] != "verified",
+        "an old server socket held outside the group must not be admitted: {admission}"
+    );
+}
+
+#[test]
+fn launch_waits_for_member_environment_before_recording() {
+    let h = Harness::new("repair-launch-env-race");
+    let mut coordinator = h.coordinator(&h.config);
+    coordinator.start().expect("start");
+    let group = coordinator
+        .record()
+        .current_group
+        .clone()
+        .expect("candidate group");
+
+    for (unit, pid, start_time, comm, cgroup) in [
+        (AUDIOD_UNIT, AUDIOD_PID, 100, "luwe-audiod", CGROUP_AUDIOD),
+        (
+            "luwe-audio-pipewire.service",
+            PIPEWIRE_PID,
+            200,
+            "pipewire",
+            CGROUP_PIPEWIRE,
+        ),
+    ] {
+        let invocation = new_id();
+        let env = h.process_env(&group, SUPERVISOR, &invocation);
+        h.systemd.activate(unit, &invocation, pid, cgroup);
+        h.kernel.add_process(pid, start_time, comm, env, cgroup);
+        h.kernel.set_cgroup(cgroup, 1, vec![pid]);
+    }
+    let wireplumber_invocation = new_id();
+    let mut pre_exec_env = h.process_env(&group, SUPERVISOR, &wireplumber_invocation);
+    pre_exec_env.remove("LUWE_AUDIOD_SUPERVISOR_GROUP");
+    h.systemd.activate(
+        "luwe-audio-wireplumber.service",
+        &wireplumber_invocation,
+        WIREPLUMBER_PID,
+        CGROUP_WIREPLUMBER,
+    );
+    h.kernel.add_process(
+        WIREPLUMBER_PID,
+        300,
+        "wireplumber",
+        pre_exec_env,
+        CGROUP_WIREPLUMBER,
+    );
+    h.kernel
+        .set_cgroup(CGROUP_WIREPLUMBER, 1, vec![WIREPLUMBER_PID]);
+
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    assert_eq!(
+        coordinator.lifecycle_name(),
+        "launching",
+        "a pre-exec environment must not fail the launch"
+    );
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert!(!entry
+        .member("luwe-audio-wireplumber.service")
+        .map(|member| member.started)
+        .unwrap_or(false));
+
+    let env = h.process_env(&group, SUPERVISOR, &wireplumber_invocation);
+    h.kernel
+        .add_process(WIREPLUMBER_PID, 300, "wireplumber", env, CGROUP_WIREPLUMBER);
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    assert_eq!(coordinator.lifecycle_name(), "active");
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert!(entry
+        .member("luwe-audio-wireplumber.service")
+        .map(|member| member.started)
+        .unwrap_or(false));
+}
+
+#[test]
+fn stop_retries_unverified_member_environment_until_it_matches() {
+    let h = Harness::new("repair-stop-env-race");
+    let mut coordinator = h.coordinator(&h.config);
+    coordinator.start().expect("start");
+    let group = coordinator
+        .record()
+        .current_group
+        .clone()
+        .expect("candidate group");
+
+    for (unit, pid, start_time, comm, cgroup) in [
+        (AUDIOD_UNIT, AUDIOD_PID, 100, "luwe-audiod", CGROUP_AUDIOD),
+        (
+            "luwe-audio-pipewire.service",
+            PIPEWIRE_PID,
+            200,
+            "pipewire",
+            CGROUP_PIPEWIRE,
+        ),
+    ] {
+        let invocation = new_id();
+        let env = h.process_env(&group, SUPERVISOR, &invocation);
+        h.systemd.activate(unit, &invocation, pid, cgroup);
+        h.kernel.add_process(pid, start_time, comm, env, cgroup);
+        h.kernel.set_cgroup(cgroup, 1, vec![pid]);
+    }
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    assert_eq!(coordinator.lifecycle_name(), "launching");
+
+    let wireplumber_invocation = new_id();
+    let mut pre_exec_env = h.process_env(&group, SUPERVISOR, &wireplumber_invocation);
+    pre_exec_env.remove("LUWE_AUDIOD_SUPERVISOR_GROUP");
+    h.systemd.activate(
+        "luwe-audio-wireplumber.service",
+        &wireplumber_invocation,
+        WIREPLUMBER_PID,
+        CGROUP_WIREPLUMBER,
+    );
+    h.kernel.add_process(
+        WIREPLUMBER_PID,
+        300,
+        "wireplumber",
+        pre_exec_env,
+        CGROUP_WIREPLUMBER,
+    );
+    h.kernel
+        .set_cgroup(CGROUP_WIREPLUMBER, 1, vec![WIREPLUMBER_PID]);
+
+    h.systemd.fail_activation(AUDIOD_UNIT, "exit-code");
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    assert_eq!(coordinator.lifecycle_name(), "stopping");
+
+    coordinator.tick();
+    let stops = fixed_unit_stops(&h.systemd.calls());
+    assert!(stops.contains(&"luwe-audio-pipewire.service".to_string()));
+    assert!(
+        !stops.contains(&"luwe-audio-wireplumber.service".to_string()),
+        "an unverified pre-exec member must not be stopped blindly: {stops:?}"
+    );
+    let entry = coordinator.record().group(&group).expect("group record");
+    assert!(!entry
+        .member("luwe-audio-wireplumber.service")
+        .map(|member| member.started)
+        .unwrap_or(false));
+
+    let env = h.process_env(&group, SUPERVISOR, &wireplumber_invocation);
+    h.kernel
+        .add_process(WIREPLUMBER_PID, 300, "wireplumber", env, CGROUP_WIREPLUMBER);
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    let stops = fixed_unit_stops(&h.systemd.calls());
+    assert!(
+        stops.contains(&"luwe-audio-wireplumber.service".to_string()),
+        "the member must be adopted and stopped once its environment is visible: {stops:?}"
+    );
+
+    h.stop_group_units();
+    h.clock.advance_ms(10);
+    coordinator.tick();
+    assert_eq!(coordinator.lifecycle_name(), "stopped");
+    assert_eq!(coordinator.record().phase, "stopped");
 }
