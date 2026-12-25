@@ -2,7 +2,10 @@
 //! and the C-R5 revocation state machine.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +25,10 @@ use crate::model::{
     MediaOffer, MonitorEndpoint, PlaybackEndpoint, PreparedHandoff, Readback, RequestRecord,
     RoleInstance, RouteCancelRecord, RouteDelegate, RouteRequestRecord, SessionRoute,
     StreamCategory, StreamLevel, StreamState,
+};
+use crate::physical_gate::{
+    endpoint_is_capture_allowed, gate_status_current_for, raw_graph_fingerprint, AdmittedGate,
+    EndpointGateStatus, GateError, GatePoll, PhysicalGateApplicability, PhysicalGateRuntime,
 };
 use crate::protocol::{
     AcquireParams, AcquireResult, BusSender, Context, ExecuteParams, NegotiateResult,
@@ -391,6 +398,10 @@ struct State {
     verified_request_id: String,
     verified_supervisor: String,
     verified_evidence_fields: String,
+    physical_gate_enabled: bool,
+    gate_max_age_ns: u64,
+    raw_refs: BTreeMap<(String, String), Ref>,
+    gate_statuses: BTreeMap<String, EndpointGateStatus>,
 }
 
 pub struct AudioAuthority {
@@ -401,6 +412,10 @@ pub struct AudioAuthority {
     backend: SharedBackend,
     role_issuer: Arc<dyn RoleIssuer>,
     supervisor: Mutex<Option<Arc<SupervisorClient>>>,
+    physical_gate: Arc<Mutex<Option<Arc<PhysicalGateRuntime>>>>,
+    publication_lock: Mutex<()>,
+    gate_diagnostics_path: Mutex<Option<PathBuf>>,
+    last_gate_diagnostics: Mutex<Option<String>>,
 }
 
 impl AudioAuthority {
@@ -414,6 +429,29 @@ impl AudioAuthority {
     ) -> Self {
         let effects = Effects::new();
         let media_fds = effects.media_fds.clone();
+        let physical_gate: Arc<Mutex<Option<Arc<PhysicalGateRuntime>>>> =
+            Arc::new(Mutex::new(None));
+        let submission_gate_handle = physical_gate.clone();
+        let submission_gate: crate::adapters::MediaSubmitGate = Arc::new(move |endpoint_id| {
+            let Some(runtime) = submission_gate_handle.lock().unwrap().clone() else {
+                return true;
+            };
+            let Ok(now) = runtime.now_ns() else {
+                return false;
+            };
+            let public_id = runtime
+                .admitted()
+                .and_then(|admitted| {
+                    admitted
+                        .capture_refs
+                        .get(endpoint_id)
+                        .map(|item| item.id.clone())
+                })
+                .unwrap_or_else(|| endpoint_id.to_string());
+            let statuses = runtime.diagnostics().statuses;
+            gate_status_current_for(&statuses, &public_id, now, runtime.max_age_ns())
+        });
+        backend.install_media_submit_gate(Some(submission_gate));
         let mut state = State {
             authority_generation: random_hex(16),
             revision: 0,
@@ -459,6 +497,10 @@ impl AudioAuthority {
             verified_request_id: String::new(),
             verified_supervisor: String::new(),
             verified_evidence_fields: String::new(),
+            physical_gate_enabled: false,
+            gate_max_age_ns: 0,
+            raw_refs: BTreeMap::new(),
+            gate_statuses: BTreeMap::new(),
         };
         state.load_graph(graph);
         Self {
@@ -469,6 +511,68 @@ impl AudioAuthority {
             backend,
             role_issuer,
             supervisor: Mutex::new(None),
+            physical_gate,
+            publication_lock: Mutex::new(()),
+            gate_diagnostics_path: Mutex::new(None),
+            last_gate_diagnostics: Mutex::new(None),
+        }
+    }
+
+    pub fn set_gate_diagnostics_path(&self, path: Option<PathBuf>) {
+        *self.gate_diagnostics_path.lock().unwrap() = path;
+    }
+
+    pub fn write_protected_gate_diagnostics(&self) -> Result<(), std::io::Error> {
+        let Some(path) = self.gate_diagnostics_path.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        let Some(runtime) = self.physical_gate_runtime() else {
+            return Ok(());
+        };
+        let diagnostics: crate::physical_gate::GateDiagnostics = runtime.diagnostics();
+        let bytes = serde_json::to_vec_pretty(&diagnostics)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        let serialized = String::from_utf8(bytes.clone())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if *self.last_gate_diagnostics.lock().unwrap() == Some(serialized.clone()) {
+            return Ok(());
+        }
+        let parent = path.parent().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "diagnostics path has no parent",
+            )
+        })?;
+        let temp_path = parent.join(format!(
+            "gate-diagnostics.{}.{}.tmp",
+            std::process::id(),
+            random_hex(8)
+        ));
+        {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&temp_path, &path)?;
+        *self.last_gate_diagnostics.lock().unwrap() = Some(serialized);
+        Ok(())
+    }
+
+    pub fn gate_now_ns(&self) -> Result<u64, ProtocolError> {
+        if let Some(runtime) = self.physical_gate_runtime() {
+            runtime.now_ns().map_err(|_| {
+                ProtocolError::with_detail(
+                    ERR_AUTHORITY_UNAVAILABLE,
+                    "physical gate clock is unavailable",
+                )
+            })
+        } else {
+            Ok(self.clock.now_ns())
         }
     }
 
@@ -2044,7 +2148,63 @@ impl AudioAuthority {
     /// A seal therefore linearizes either before the send (and rejects it) or
     /// after it (and shuts the service-side descriptor, which the client sees
     /// as EOF); there is no check-then-send window.
-    pub fn with_media_send_gate<T>(&self, send: impl FnOnce() -> T) -> Result<T, ProtocolError> {
+    pub fn with_media_send_gate<T>(
+        &self,
+        offer_id: Option<&str>,
+        send: impl FnOnce() -> T,
+    ) -> Result<T, ProtocolError> {
+        let _publication = self.publication_lock.lock().unwrap();
+        if let Some(offer_id) = offer_id {
+            let runtime = self.physical_gate_runtime();
+            let gate_now = self.gate_now_ns().ok();
+            let mut state = self.state.lock().unwrap();
+            let Some(offer) = state.media_offers.get(offer_id) else {
+                return Err(ProtocolError::with_detail(
+                    ERR_CONFLICT,
+                    "media offer is no longer valid for fd delivery",
+                ));
+            };
+            if !offer.accepted || !offer.consumed {
+                return Err(ProtocolError::with_detail(
+                    ERR_CONFLICT,
+                    "media offer is not awaiting fd delivery",
+                ));
+            }
+            let stream_id = offer.stream.id.clone();
+            let stream = state.streams.get(&stream_id).cloned();
+            let is_capture = stream
+                .as_ref()
+                .map(|stream| stream.category == StreamCategory::Capture)
+                .unwrap_or(false);
+            let capture_endpoint = stream.and_then(|stream| stream.endpoint.clone());
+            if let Some(runtime) = runtime.as_ref() {
+                let poll = runtime.poll(0);
+                state.apply_gate_poll(&poll, self.clock.now_ns());
+            }
+            if is_capture && runtime.is_some() {
+                let Some(endpoint) = capture_endpoint else {
+                    return Err(ProtocolError::new(ERR_NOT_READY));
+                };
+                if let Err(error) = capture_gate_decision(&state, &endpoint.id, gate_now) {
+                    let now = self.clock.now_ns();
+                    revoke_capture_endpoint(&mut state, &*self.backend, &endpoint.id, now);
+                    state.invalidate_offers_for_endpoint(&endpoint.id, now);
+                    return Err(error);
+                }
+            }
+            let Some(current) = state.media_offers.get(offer_id) else {
+                return Err(ProtocolError::with_detail(
+                    ERR_CONFLICT,
+                    "media offer was invalidated before fd delivery",
+                ));
+            };
+            if !current.accepted || !current.consumed {
+                return Err(ProtocolError::with_detail(
+                    ERR_CONFLICT,
+                    "media offer was invalidated before fd delivery",
+                ));
+            }
+        }
         if self.supervisor_client().is_none() {
             return Ok(send());
         }
@@ -2268,6 +2428,9 @@ impl AudioAuthority {
         if self.supervisor_client().is_some() && !self.refresh_admission().is_verified() {
             return false;
         }
+        if self.physical_gate_runtime().is_some() {
+            return self.admit_physical_gate(&graph);
+        }
         let mut state = self.state.lock().unwrap();
         state.load_graph(graph);
         state.revision += 1;
@@ -2298,6 +2461,14 @@ impl AudioAuthority {
         let supervised = self.supervisor_client().is_some();
         if supervised && (self.effects.sealed() || !self.effects.admission_open()) {
             return false;
+        }
+        if self.physical_gate_runtime().is_some() {
+            let deadline = Instant::now() + GRAPH_REFRESH_WINDOW;
+            let graph = match self.backend.read_graph_until(deadline) {
+                Ok(graph) => graph,
+                Err(_) => return false,
+            };
+            return self.admit_physical_gate(&graph);
         }
         let epoch_before = match self.state.try_lock() {
             Ok(state) => state.graph_source_epoch,
@@ -2350,7 +2521,11 @@ impl AudioAuthority {
         let mut state = self.state.lock().unwrap();
         if let Some(endpoint) = state.capture_endpoints.get_mut(endpoint_id) {
             endpoint.physical_blocked = blocked;
-            endpoint.is_capture_allowed = blocked == Some(false) && !endpoint.policy_blocked;
+            endpoint.is_capture_allowed = endpoint_is_capture_allowed(
+                endpoint.policy_blocked,
+                blocked,
+                endpoint.physical_gate_applicability,
+            );
         }
         let mut records = Vec::new();
         if blocked != Some(false) {
@@ -2363,6 +2538,232 @@ impl AudioAuthority {
         }
         state.revision += 1;
         records
+    }
+
+    pub fn install_physical_gate(&self, runtime: Arc<PhysicalGateRuntime>) {
+        let max_age_ns = runtime.max_age_ns();
+        *self.physical_gate.lock().unwrap() = Some(runtime);
+        let mut state = self.state.lock().unwrap();
+        state.physical_gate_enabled = true;
+        state.gate_max_age_ns = max_age_ns;
+        for endpoint in state.capture_endpoints.values_mut() {
+            endpoint.physical_blocked = None;
+            endpoint.physical_gate_applicability = Some(PhysicalGateApplicability::Unknown);
+            endpoint.is_capture_allowed = false;
+        }
+    }
+
+    pub fn physical_gate_runtime(&self) -> Option<Arc<PhysicalGateRuntime>> {
+        self.physical_gate.lock().unwrap().clone()
+    }
+
+    pub fn admit_physical_gate_for_group<F>(
+        &self,
+        raw: &GraphSnapshot,
+        group_generation: &str,
+        reader: F,
+    ) -> bool
+    where
+        F: FnMut() -> Result<GraphSnapshot, GateError>,
+    {
+        let epoch_before = self
+            .state
+            .try_lock()
+            .map(|state| state.graph_source_epoch)
+            .ok();
+        self.admit_physical_gate_for_group_with_epoch(raw, group_generation, reader, epoch_before)
+    }
+
+    pub fn admit_physical_gate_for_group_with_epoch<F>(
+        &self,
+        raw: &GraphSnapshot,
+        group_generation: &str,
+        reader: F,
+        epoch_before: Option<u64>,
+    ) -> bool
+    where
+        F: FnMut() -> Result<GraphSnapshot, GateError>,
+    {
+        let _publication = self.publication_lock.lock().unwrap();
+        let Some(runtime) = self.physical_gate_runtime() else {
+            return false;
+        };
+        let mut reader = reader;
+        let now = self.clock.now_ns();
+        let admission_before = match self.verify_supervisor_for_publication(group_generation) {
+            Ok(value) => value,
+            Err(error) => {
+                let mut state = self.state.lock().unwrap();
+                state.apply_gate_loss(&error.detail.unwrap_or(error.code), now);
+                return false;
+            }
+        };
+        if runtime.admitted().is_some() {
+            let poll = runtime.poll(0);
+            self.apply_gate_poll(&poll);
+        }
+        if let Some(admitted) = runtime.admitted() {
+            if admitted.raw_graph_fingerprint != raw_graph_fingerprint(raw)
+                || admitted.group_generation != group_generation
+            {
+                let mut state = self.state.lock().unwrap();
+                state.apply_gate_loss("graph_changed_before_candidate", now);
+            }
+        }
+        let admitted = match runtime.admit_with_reader(&mut reader, group_generation) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                if runtime.admitted().is_some() {
+                    let poll = runtime.poll(0);
+                    self.apply_gate_poll(&poll);
+                } else {
+                    let mut state = self.state.lock().unwrap();
+                    if state.graph_is_empty() {
+                        state.apply_unadmitted_graph(raw, &error.detail, now);
+                    } else {
+                        state.apply_gate_loss(&error.detail, now);
+                    }
+                }
+                return false;
+            }
+        };
+        let admission_after = match self.verify_supervisor_for_publication(group_generation) {
+            Ok(value) => value,
+            Err(error) => {
+                let detail = error.detail.unwrap_or(error.code);
+                runtime.abort_pending_admission(&detail);
+                let mut state = self.state.lock().unwrap();
+                state.apply_gate_loss(&detail, now);
+                return false;
+            }
+        };
+        if admission_before != admission_after {
+            runtime.abort_pending_admission("supervisor_admission_changed_before_publication");
+            let mut state = self.state.lock().unwrap();
+            state.apply_gate_loss("supervisor_admission_changed_before_publication", now);
+            return false;
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some(expected_epoch) = epoch_before {
+            if state.graph_source_epoch != expected_epoch {
+                runtime.abort_pending_admission("graph_source_epoch_changed");
+                state.apply_gate_loss("graph_source_epoch_changed", now);
+                return false;
+            }
+        }
+        if self.supervisor_client().is_some()
+            && (state.supervisor_group.as_deref() != Some(group_generation)
+                || !self.effects.admission_open()
+                || state.admission_quarantine.is_some())
+        {
+            runtime.abort_pending_admission("admission_not_verified_for_publication");
+            state.apply_gate_loss("admission_not_verified_for_publication", now);
+            return false;
+        }
+        let _commit_guard = match self.lock_commit_gate() {
+            Ok(gate) => gate,
+            Err(_) => {
+                runtime.abort_pending_admission("admission_sealed_before_publication");
+                state.apply_gate_loss("admission_sealed_before_publication", now);
+                return false;
+            }
+        };
+        let (verified_raw, admitted) =
+            match runtime.recheck_admission_for_commit(&admitted, &mut reader, group_generation) {
+                Ok(value) => value,
+                Err(error) => {
+                    if runtime.admitted().is_some() {
+                        let poll = runtime.poll(0);
+                        drop(state);
+                        self.apply_gate_poll(&poll);
+                    } else if state.graph_is_empty() {
+                        state.apply_unadmitted_graph(raw, &error.detail, now);
+                    } else {
+                        state.apply_gate_loss(&error.detail, now);
+                    }
+                    return false;
+                }
+            };
+        state.apply_admitted_gate(&verified_raw, &admitted, now);
+        true
+    }
+
+    fn verify_supervisor_for_publication(
+        &self,
+        group_generation: &str,
+    ) -> Result<Option<(String, String)>, ProtocolError> {
+        if self.supervisor_client().is_none() {
+            return Ok(None);
+        }
+        match self.refresh_admission() {
+            AdmissionOutcome::Verified {
+                group, supervisor, ..
+            } if group == group_generation => Ok(Some((group, supervisor))),
+            _ => Err(ProtocolError::with_detail(
+                ERR_AUTHORITY_UNAVAILABLE,
+                "supervisor admission is not verified for the candidate group",
+            )),
+        }
+    }
+
+    pub fn admit_physical_gate_with_raw(
+        &self,
+        raw: &GraphSnapshot,
+        group_generation: &str,
+    ) -> bool {
+        let raw_copy = raw.clone();
+        self.admit_physical_gate_for_group(raw, group_generation, move || Ok(raw_copy.clone()))
+    }
+
+    pub fn admit_physical_gate(&self, raw: &GraphSnapshot) -> bool {
+        let group = {
+            let state = self.state.lock().unwrap();
+            if state.supervisor_configured
+                && self.effects.admission_open()
+                && state.admission_quarantine.is_none()
+            {
+                state.supervisor_group.clone()
+            } else {
+                None
+            }
+        };
+        let Some(group) = group else {
+            let now = self.clock.now_ns();
+            let mut state = self.state.lock().unwrap();
+            state.apply_gate_loss("verified_group_unavailable", now);
+            return false;
+        };
+        let epoch_before = self
+            .state
+            .try_lock()
+            .map(|state| state.graph_source_epoch)
+            .ok();
+        let backend = self.backend.clone();
+        self.admit_physical_gate_for_group_with_epoch(
+            raw,
+            &group,
+            move || {
+                backend
+                    .read_graph_until(Instant::now() + GRAPH_REFRESH_WINDOW)
+                    .map_err(|error| GateError::unavailable(error.detail))
+            },
+            epoch_before,
+        )
+    }
+
+    pub fn apply_gate_poll(&self, poll: &GatePoll) -> Vec<RevocationReadback> {
+        let now = self.clock.now_ns();
+        let mut state = self.state.lock().unwrap();
+        state.apply_gate_poll(poll, now)
+    }
+
+    pub fn poll_physical_gate(&self) -> Vec<RevocationReadback> {
+        let _publication = self.publication_lock.lock().unwrap();
+        let Some(runtime) = self.physical_gate_runtime() else {
+            return Vec::new();
+        };
+        let poll = runtime.poll(0);
+        self.apply_gate_poll(&poll)
     }
 
     pub fn set_backend_online(&self, online: bool) {
@@ -2549,6 +2950,7 @@ impl AudioAuthority {
 
     pub fn read(&self, conn_id: u64, filter: Option<&Ref>) -> Result<Readback, ProtocolError> {
         let now = self.clock.now_ns();
+        let gate_now = self.gate_now_ns().ok();
         let mut state = self.state.lock().unwrap();
         expire_leases(&mut state, now);
         self.admission_gate()?;
@@ -2561,7 +2963,7 @@ impl AudioAuthority {
             return Ok(Readback::empty(state.revision, now));
         };
         ensure_session_routes(&mut state, context);
-        let readback = build_readback(&state, &conn, now, filter)?;
+        let readback = build_readback(&state, &conn, now, gate_now, filter)?;
         Ok(readback)
     }
 
@@ -2571,6 +2973,7 @@ impl AudioAuthority {
         cursor: Option<&str>,
     ) -> Result<(SubscriptionRecord, Readback), ProtocolError> {
         let now = self.clock.now_ns();
+        let gate_now = self.gate_now_ns().ok();
         let mut state = self.state.lock().unwrap();
         expire_leases(&mut state, now);
         self.admission_gate()?;
@@ -2587,7 +2990,7 @@ impl AudioAuthority {
                 .cloned();
             match record {
                 Some(record) if record.revision == state.revision => {
-                    let readback = build_readback(&state, &conn, now, None)?;
+                    let readback = build_readback(&state, &conn, now, gate_now, None)?;
                     return Ok((record, readback));
                 }
                 Some(_) => return Err(ProtocolError::new(ERR_RESYNC_REQUIRED)),
@@ -2606,7 +3009,7 @@ impl AudioAuthority {
             cursor: cursor.clone(),
         };
         state.subscriptions.insert(id, record.clone());
-        let readback = build_readback(&state, &conn, now, None)?;
+        let readback = build_readback(&state, &conn, now, gate_now, None)?;
         Ok((record, readback))
     }
 
@@ -2889,6 +3292,8 @@ impl AudioAuthority {
             self.require_fresh_admission()?;
         }
         let now = self.clock.now_ns();
+        let gate_now = || self.gate_now_ns().ok();
+        let refresh_gate = || self.physical_gate_runtime().map(|runtime| runtime.poll(0));
         let mut state = self.state.lock().unwrap();
         self.sync_pending_diagnostics(&mut state);
         expire_leases(&mut state, now);
@@ -2981,6 +3386,8 @@ impl AudioAuthority {
             &params,
             &generation,
             now,
+            &gate_now,
+            &refresh_gate,
             &mut undo,
         );
         let outcome = match outcome {
@@ -3307,7 +3714,9 @@ impl AudioAuthority {
         offer_id: &str,
     ) -> Result<(Json, OwnedFd), ProtocolError> {
         self.require_fresh_admission()?;
+        let _ = self.poll_physical_gate();
         let now = self.clock.now_ns();
+        let gate_now = self.gate_now_ns().ok();
         let mut state = self.state.lock().unwrap();
         self.sync_pending_diagnostics(&mut state);
         expire_leases(&mut state, now);
@@ -3354,10 +3763,19 @@ impl AudioAuthority {
             .endpoint
             .clone()
             .ok_or_else(|| ProtocolError::new(ERR_NOT_READY))?;
+        if stream.category == StreamCategory::Capture {
+            if let Err(error) = capture_gate_decision(&state, &endpoint.id, gate_now) {
+                if let Some(offer) = state.media_offers.get(offer_id).cloned() {
+                    offer_failure(&mut state, &offer, now);
+                }
+                return Err(error);
+            }
+        }
+        let backend_endpoint = state.backend_ref(&endpoint);
         self.commit_gate()?;
         let handle = self
             .backend
-            .open_stream(&stream_id, &endpoint, stream.category)
+            .open_stream(&stream_id, &backend_endpoint, stream.category)
             .map_err(backend_error)?;
         if let Err(error) = self.commit_gate() {
             let _ = self
@@ -3400,7 +3818,9 @@ impl AudioAuthority {
 
     pub fn confirm_media(&self, conn_id: u64, offer_id: &str) -> Result<Json, ProtocolError> {
         self.require_fresh_admission()?;
+        let _ = self.poll_physical_gate();
         let now = self.clock.now_ns();
+        let gate_now = self.gate_now_ns().ok();
         let (service_fd, expected_process, expected_uid, expected_direction) = {
             let mut state = self.state.lock().unwrap();
             self.sync_pending_diagnostics(&mut state);
@@ -3421,7 +3841,8 @@ impl AudioAuthority {
                     "state": "active",
                 }));
             }
-            let (_, stream, _) = validate_media_confirmation(&state, conn_id, offer_id, now)?;
+            let (_, stream, _) =
+                validate_media_confirmation(&state, conn_id, offer_id, now, gate_now)?;
             let media_fds = state.media_fds.lock().unwrap();
             let fd = media_fds
                 .get(&offer.stream.id)
@@ -3468,9 +3889,11 @@ impl AudioAuthority {
             ));
         }
         let now = self.clock.now_ns();
+        let gate_now = self.gate_now_ns().ok();
         let mut state = self.state.lock().unwrap();
         expire_leases(&mut state, now);
-        let (offer, _stream, _) = validate_media_confirmation(&state, conn_id, offer_id, now)?;
+        let (offer, _stream, _) =
+            validate_media_confirmation(&state, conn_id, offer_id, now, gate_now)?;
         if offer.confirmed {
             return Ok(json!({
                 "status": "applied",
@@ -3939,7 +4362,13 @@ impl AudioAuthority {
                 || (binding.resource.kind == "audio_card"
                     && old_cards.contains(&binding.resource.id)))
         });
-        state.replace_graph(snapshot);
+        if state.physical_gate_enabled {
+            state.raw_refs.clear();
+            state.gate_statuses.clear();
+            state.replace_graph(GraphSnapshot::empty());
+        } else {
+            state.replace_graph(snapshot);
+        }
         state.revision += 1;
         state
             .cards
@@ -3963,6 +4392,7 @@ impl AudioAuthority {
         let close_incomplete;
         let group_deadline;
         let restart_result;
+        let mut graph_to_admit = None;
         {
             let mut state = self.state.lock().unwrap();
             self.sync_pending_diagnostics(&mut state);
@@ -4102,8 +4532,12 @@ impl AudioAuthority {
                     );
                 }
             } else if let Some(graph) = graph_to_load {
-                state.retired_graph_refs.clear();
-                state.load_graph(graph);
+                if state.physical_gate_enabled {
+                    graph_to_admit = Some(graph);
+                } else {
+                    state.retired_graph_refs.clear();
+                    state.load_graph(graph);
+                }
             }
             for record in &records {
                 state.revocations.push(record.clone());
@@ -4114,6 +4548,9 @@ impl AudioAuthority {
                 route.audience_revision += 1;
             }
             state.revision += 1;
+        }
+        if let Some(graph) = graph_to_admit {
+            let _ = self.admit_physical_gate(&graph);
         }
         records
     }
@@ -4200,10 +4637,299 @@ impl State {
                 .get(&endpoint.reference.id)
                 .copied()
                 .unwrap_or(endpoint.policy_blocked);
-            endpoint.is_capture_allowed =
-                !endpoint.policy_blocked && endpoint.physical_blocked == Some(false);
+            endpoint.is_capture_allowed = endpoint_is_capture_allowed(
+                endpoint.policy_blocked,
+                endpoint.physical_blocked,
+                endpoint.physical_gate_applicability,
+            );
         }
         graph
+    }
+
+    fn backend_ref(&self, reference: &Ref) -> Ref {
+        self.raw_refs
+            .get(&(reference.kind.clone(), reference.id.clone()))
+            .cloned()
+            .unwrap_or_else(|| reference.clone())
+    }
+
+    fn has_capture_activity(&self, endpoint_id: &str) -> bool {
+        self.streams.values().any(|stream| {
+            stream.category == StreamCategory::Capture
+                && stream.state != StreamState::Stopped
+                && stream
+                    .endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.id == endpoint_id)
+                    .unwrap_or(false)
+        }) || self.media_offers.values().any(|offer| {
+            !offer.confirmed
+                && self
+                    .streams
+                    .get(&offer.stream.id)
+                    .and_then(|stream| stream.endpoint.as_ref())
+                    .map(|endpoint| endpoint.id == endpoint_id)
+                    .unwrap_or(false)
+        })
+    }
+
+    fn invalidate_offers_for_endpoint(&mut self, endpoint_id: &str, now: u64) {
+        let offers: Vec<MediaOffer> = self
+            .media_offers
+            .values()
+            .filter(|offer| {
+                !offer.confirmed
+                    && self
+                        .streams
+                        .get(&offer.stream.id)
+                        .and_then(|stream| stream.endpoint.as_ref())
+                        .map(|endpoint| endpoint.id == endpoint_id)
+                        .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        for offer in offers {
+            offer_failure(self, &offer, now);
+        }
+    }
+
+    fn retire_gate_capture(&mut self, backend: &dyn AudioGraphBackend, public_id: &str, now: u64) {
+        let _ = revoke_capture_endpoint(self, backend, public_id, now);
+        self.invalidate_offers_for_endpoint(public_id, now);
+        if let Some(endpoint) = self.capture_endpoints.remove(public_id) {
+            self.retire_ref(&endpoint.reference);
+        }
+    }
+
+    fn retire_gate_card(&mut self, backend: &dyn AudioGraphBackend, public_id: &str, now: u64) {
+        let capture_ids: Vec<String> = self
+            .capture_endpoints
+            .values()
+            .filter(|endpoint| {
+                endpoint
+                    .card
+                    .as_ref()
+                    .map(|card| card.id == public_id)
+                    .unwrap_or(false)
+            })
+            .map(|endpoint| endpoint.reference.id.clone())
+            .collect();
+        for capture_id in capture_ids {
+            self.retire_gate_capture(backend, &capture_id, now);
+        }
+        self.retire_card_graph(public_id);
+        self.cards.remove(public_id);
+        self.profiles
+            .retain(|_, profile| profile.card.id != public_id);
+        self.ports.retain(|_, port| port.card.id != public_id);
+        self.playback_endpoints.retain(|_, endpoint| {
+            endpoint.card.as_ref().map(|card| card.id.as_str()) != Some(public_id)
+        });
+    }
+
+    fn apply_statuses_to_endpoints(
+        &mut self,
+        statuses: &BTreeMap<String, EndpointGateStatus>,
+        old_statuses: &BTreeMap<String, EndpointGateStatus>,
+        now: u64,
+    ) -> Vec<RevocationReadback> {
+        let backend = self.backend.clone();
+        let endpoint_ids: Vec<String> = self.capture_endpoints.keys().cloned().collect();
+        let mut revocations = Vec::new();
+        for endpoint_id in endpoint_ids {
+            let Some(status) = statuses.get(&endpoint_id) else {
+                continue;
+            };
+            let (applicability, physical) = match status.applicability {
+                PhysicalGateApplicability::NotApplicable => {
+                    (PhysicalGateApplicability::NotApplicable, None)
+                }
+                PhysicalGateApplicability::Applicable => {
+                    (PhysicalGateApplicability::Applicable, status.hardware_gate)
+                }
+                PhysicalGateApplicability::Unknown => (PhysicalGateApplicability::Unknown, None),
+            };
+            let policy = self
+                .policy_privacy
+                .get(&endpoint_id)
+                .copied()
+                .unwrap_or(false);
+            let allowed = endpoint_is_capture_allowed(policy, physical, Some(applicability));
+            if let Some(endpoint) = self.capture_endpoints.get_mut(&endpoint_id) {
+                endpoint.policy_blocked = policy;
+                endpoint.physical_gate_applicability = Some(applicability);
+                endpoint.physical_blocked = physical;
+                endpoint.is_capture_allowed = allowed;
+            }
+            let was_allowed = old_statuses
+                .get(&endpoint_id)
+                .map(|previous| {
+                    previous.applicability == PhysicalGateApplicability::NotApplicable
+                        || (previous.applicability == PhysicalGateApplicability::Applicable
+                            && previous.hardware_gate == Some(false))
+                })
+                .unwrap_or(false);
+            if !allowed && (was_allowed || self.has_capture_activity(&endpoint_id)) {
+                revocations.extend(revoke_capture_endpoint(self, &*backend, &endpoint_id, now));
+                self.invalidate_offers_for_endpoint(&endpoint_id, now);
+            }
+        }
+        revocations
+    }
+
+    fn apply_admitted_gate(
+        &mut self,
+        raw: &GraphSnapshot,
+        admitted: &AdmittedGate,
+        now: u64,
+    ) -> Vec<RevocationReadback> {
+        let backend = self.backend.clone();
+        let old_statuses = self.gate_statuses.clone();
+        let old_raw_refs = std::mem::take(&mut self.raw_refs);
+        let mut changed_old_public: Vec<(String, String)> = Vec::new();
+        for ((kind, public_id), old_raw) in &old_raw_refs {
+            let new_public = if kind == "audio_card" {
+                admitted.card_refs.get(&old_raw.id)
+            } else {
+                admitted.capture_refs.get(&old_raw.id)
+            };
+            let old_public = if kind == "audio_card" {
+                self.cards.get(public_id).map(|card| card.reference.clone())
+            } else {
+                self.capture_endpoints
+                    .get(public_id)
+                    .map(|endpoint| endpoint.reference.clone())
+            };
+            if new_public
+                .map(|reference| Some(reference) != old_public.as_ref())
+                .unwrap_or(true)
+            {
+                changed_old_public.push((kind.clone(), public_id.clone()));
+            }
+        }
+        for (kind, public_id) in changed_old_public {
+            if kind == "capture_endpoint" {
+                self.retire_gate_capture(&*backend, &public_id, now);
+            } else {
+                self.retire_gate_card(&*backend, &public_id, now);
+            }
+        }
+        for (new_public_id, raw_ref) in &admitted.capture_public_to_raw {
+            let old_public = old_raw_refs.iter().find_map(|((kind, id), raw)| {
+                (kind == "capture_endpoint" && raw.id == raw_ref.id).then(|| id.clone())
+            });
+            if let Some(old_public) = old_public {
+                if old_public != *new_public_id {
+                    if let Some(policy) = self.policy_privacy.remove(&old_public) {
+                        self.policy_privacy.insert(new_public_id.clone(), policy);
+                    }
+                }
+            }
+        }
+        let mut new_raw_refs = BTreeMap::new();
+        for (public_id, raw_ref) in &admitted.card_public_to_raw {
+            new_raw_refs.insert(
+                ("audio_card".to_string(), public_id.clone()),
+                raw_ref.clone(),
+            );
+        }
+        for (public_id, raw_ref) in &admitted.capture_public_to_raw {
+            new_raw_refs.insert(
+                ("capture_endpoint".to_string(), public_id.clone()),
+                raw_ref.clone(),
+            );
+        }
+        self.raw_refs = new_raw_refs;
+        self.gate_statuses = admitted.statuses.clone();
+        let graph = publicize_graph(raw, admitted);
+        let revocations = self.apply_statuses_to_endpoints(&admitted.statuses, &old_statuses, now);
+        // Reconcile gate status before the new graph is visible so a newly
+        // published capture endpoint never appears with a stale open decision.
+        for (endpoint_id, status) in &admitted.statuses {
+            if let Some(endpoint) = self.capture_endpoints.get_mut(endpoint_id) {
+                endpoint.physical_gate_applicability = Some(status.applicability);
+                endpoint.physical_blocked =
+                    if status.applicability == PhysicalGateApplicability::Applicable {
+                        status.hardware_gate
+                    } else {
+                        None
+                    };
+                let policy = self
+                    .policy_privacy
+                    .get(endpoint_id)
+                    .copied()
+                    .unwrap_or(endpoint.policy_blocked);
+                endpoint.policy_blocked = policy;
+                endpoint.is_capture_allowed = endpoint_is_capture_allowed(
+                    policy,
+                    endpoint.physical_blocked,
+                    Some(status.applicability),
+                );
+            }
+        }
+        self.load_graph(graph);
+        for (endpoint_id, policy) in &self.policy_privacy {
+            if let Some(endpoint) = self.capture_endpoints.get_mut(endpoint_id) {
+                endpoint.policy_blocked = *policy;
+                endpoint.is_capture_allowed = endpoint_is_capture_allowed(
+                    *policy,
+                    endpoint.physical_blocked,
+                    endpoint.physical_gate_applicability,
+                );
+            }
+        }
+        self.revision += 1;
+        revocations
+    }
+
+    fn apply_gate_poll(&mut self, poll: &GatePoll, now: u64) -> Vec<RevocationReadback> {
+        let old_statuses = self.gate_statuses.clone();
+        self.gate_statuses = poll.statuses.clone();
+        self.apply_statuses_to_endpoints(&poll.statuses, &old_statuses, now)
+    }
+
+    fn apply_gate_loss(&mut self, reason: &str, now: u64) -> Vec<RevocationReadback> {
+        if !self.physical_gate_enabled {
+            return Vec::new();
+        }
+        let mut statuses = BTreeMap::new();
+        let endpoint_ids: Vec<String> = self
+            .capture_endpoints
+            .keys()
+            .chain(self.gate_statuses.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for endpoint_id in endpoint_ids {
+            let reference = self
+                .capture_endpoints
+                .get(&endpoint_id)
+                .map(|endpoint| endpoint.reference.clone())
+                .or_else(|| {
+                    self.gate_statuses
+                        .get(&endpoint_id)
+                        .map(|status| status.endpoint_ref.clone())
+                });
+            let Some(reference) = reference else {
+                continue;
+            };
+            let upstream = self
+                .gate_statuses
+                .get(&endpoint_id)
+                .map(|status| status.upstream_microphones.clone())
+                .unwrap_or_default();
+            statuses.insert(
+                endpoint_id,
+                EndpointGateStatus::unknown(reference, upstream, reason.to_string()),
+            );
+        }
+        let poll = GatePoll {
+            statuses,
+            lost_endpoints: Vec::new(),
+            admission_lost: Some(reason.to_string()),
+        };
+        self.apply_gate_poll(&poll, now)
     }
 
     fn replace_graph(&mut self, graph: GraphSnapshot) {
@@ -4228,6 +4954,9 @@ impl State {
             monitor_endpoints,
             hardware_controls,
             provenance,
+            raw_nodes: _,
+            raw_links: _,
+            raw_enumeration_complete: _,
         } = graph;
         let provenance: BTreeMap<GraphRefKey, GraphObjectProvenance> = provenance
             .into_iter()
@@ -4277,8 +5006,11 @@ impl State {
                 &endpoint.reference,
                 provenance.get(&ref_key(&endpoint.reference)),
             );
-            endpoint.is_capture_allowed =
-                !endpoint.policy_blocked && endpoint.physical_blocked == Some(false);
+            endpoint.is_capture_allowed = endpoint_is_capture_allowed(
+                endpoint.policy_blocked,
+                endpoint.physical_blocked,
+                endpoint.physical_gate_applicability,
+            );
             self.capture_endpoints
                 .insert(endpoint.reference.id.clone(), endpoint);
         }
@@ -4301,6 +5033,48 @@ impl State {
             self.hardware_controls
                 .insert(control.reference.id.clone(), control);
         }
+    }
+
+    fn graph_is_empty(&self) -> bool {
+        self.cards.is_empty()
+            && self.profiles.is_empty()
+            && self.ports.is_empty()
+            && self.playback_endpoints.is_empty()
+            && self.capture_endpoints.is_empty()
+            && self.monitor_endpoints.is_empty()
+            && self.hardware_controls.is_empty()
+    }
+
+    fn apply_unadmitted_graph(&mut self, raw: &GraphSnapshot, reason: &str, now: u64) {
+        self.load_graph(raw.clone());
+        for endpoint in self.capture_endpoints.values_mut() {
+            endpoint.physical_gate_applicability = Some(PhysicalGateApplicability::Unknown);
+            endpoint.physical_blocked = None;
+            endpoint.is_capture_allowed = false;
+            let reference = endpoint.reference.clone();
+            let mut status =
+                EndpointGateStatus::unknown(reference.clone(), Vec::new(), reason.to_string());
+            status.loss_at_ns = Some(now);
+            self.gate_statuses.insert(reference.id.clone(), status);
+        }
+        let mut new_raw_refs = BTreeMap::new();
+        for card in &raw.cards {
+            new_raw_refs.insert(
+                ("audio_card".to_string(), card.reference.id.clone()),
+                card.reference.clone(),
+            );
+        }
+        for endpoint in &raw.capture_endpoints {
+            new_raw_refs.insert(
+                (
+                    "capture_endpoint".to_string(),
+                    endpoint.reference.id.clone(),
+                ),
+                endpoint.reference.clone(),
+            );
+        }
+        self.raw_refs = new_raw_refs;
+        self.revision += 1;
     }
 
     fn record_graph_provenance(
@@ -4856,6 +5630,9 @@ impl State {
             monitor_endpoints,
             hardware_controls,
             provenance,
+            raw_nodes: _,
+            raw_links: _,
+            raw_enumeration_complete: _,
         } = graph;
         let snapshot_prov: BTreeMap<GraphRefKey, GraphObjectProvenance> = provenance
             .into_iter()
@@ -5062,8 +5839,11 @@ impl State {
                 }
             } else {
                 let mut endpoint = endpoint;
-                endpoint.is_capture_allowed =
-                    !endpoint.policy_blocked && endpoint.physical_blocked == Some(false);
+                endpoint.is_capture_allowed = endpoint_is_capture_allowed(
+                    endpoint.policy_blocked,
+                    endpoint.physical_blocked,
+                    endpoint.physical_gate_applicability,
+                );
                 self.capture_endpoints
                     .insert(endpoint.reference.id.clone(), endpoint.clone());
                 self.upgrade_graph_provenance(&endpoint_ref, prov.as_ref());
@@ -5146,6 +5926,205 @@ impl State {
 }
 
 type GraphRefKey = (String, String, String);
+
+fn publicize_graph(raw: &GraphSnapshot, admitted: &AdmittedGate) -> GraphSnapshot {
+    let map_ref = |reference: &Ref| -> Ref {
+        match reference.kind.as_str() {
+            "audio_card" => admitted
+                .card_refs
+                .get(&reference.id)
+                .cloned()
+                .unwrap_or_else(|| reference.clone()),
+            "capture_endpoint" => admitted
+                .capture_refs
+                .get(&reference.id)
+                .cloned()
+                .unwrap_or_else(|| reference.clone()),
+            _ => reference.clone(),
+        }
+    };
+    let mut cards = raw.cards.clone();
+    for card in &mut cards {
+        card.reference = map_ref(&card.reference);
+        card.hardware_generation = card.reference.generation.clone();
+    }
+    let mut profiles = raw.profiles.clone();
+    for profile in &mut profiles {
+        profile.card = map_ref(&profile.card);
+        profile.ports = profile.ports.iter().map(&map_ref).collect();
+        profile.endpoints = profile.endpoints.iter().map(&map_ref).collect();
+    }
+    let mut ports = raw.ports.clone();
+    for port in &mut ports {
+        port.card = map_ref(&port.card);
+    }
+    let mut playback = raw.playback_endpoints.clone();
+    for endpoint in &mut playback {
+        endpoint.card = endpoint.card.as_ref().map(map_ref);
+    }
+    let mut capture = raw.capture_endpoints.clone();
+    for endpoint in &mut capture {
+        endpoint.reference = map_ref(&endpoint.reference);
+        endpoint.card = endpoint.card.as_ref().map(map_ref);
+        endpoint.profile = endpoint.profile.as_ref().map(map_ref);
+        endpoint.port = endpoint.port.as_ref().map(map_ref);
+        let status = admitted.statuses.get(&endpoint.reference.id);
+        let applicability = status
+            .map(|item| item.applicability)
+            .or_else(|| admitted.applicability.get(&endpoint.reference.id).copied())
+            .unwrap_or(PhysicalGateApplicability::Unknown);
+        let physical = if applicability == PhysicalGateApplicability::Applicable {
+            status.and_then(|item| item.hardware_gate)
+        } else {
+            None
+        };
+        endpoint.physical_gate_applicability = Some(applicability);
+        endpoint.physical_blocked = physical;
+        endpoint.is_capture_allowed =
+            endpoint_is_capture_allowed(endpoint.policy_blocked, physical, Some(applicability));
+    }
+    let mut monitors = raw.monitor_endpoints.clone();
+    for monitor in &mut monitors {
+        monitor.playback_endpoint = map_ref(&monitor.playback_endpoint);
+    }
+    let mut provenance = raw.provenance.clone();
+    for entry in &mut provenance {
+        entry.reference = map_ref(&entry.reference);
+    }
+    GraphSnapshot {
+        cards,
+        profiles,
+        ports,
+        playback_endpoints: playback,
+        capture_endpoints: capture,
+        monitor_endpoints: monitors,
+        hardware_controls: raw.hardware_controls.clone(),
+        provenance,
+        raw_nodes: raw.raw_nodes.clone(),
+        raw_links: raw.raw_links.clone(),
+        raw_enumeration_complete: raw.raw_enumeration_complete,
+    }
+}
+
+fn gate_status_current(state: &State, status: &EndpointGateStatus, now: u64) -> bool {
+    match status.applicability {
+        PhysicalGateApplicability::NotApplicable => true,
+        PhysicalGateApplicability::Unknown => false,
+        PhysicalGateApplicability::Applicable => {
+            if !status.upstream_microphones.is_empty() {
+                return match status.hardware_gate {
+                    Some(true) => status.upstream_microphones.iter().any(|upstream| {
+                        state
+                            .gate_statuses
+                            .get(&upstream.id)
+                            .map(|item| {
+                                item.applicability == PhysicalGateApplicability::Applicable
+                                    && item.hardware_gate == Some(true)
+                                    && gate_status_current(state, item, now)
+                            })
+                            .unwrap_or(false)
+                    }),
+                    Some(false) => status.upstream_microphones.iter().all(|upstream| {
+                        state
+                            .gate_statuses
+                            .get(&upstream.id)
+                            .map(|item| {
+                                item.applicability == PhysicalGateApplicability::Applicable
+                                    && item.hardware_gate == Some(false)
+                                    && gate_status_current(state, item, now)
+                            })
+                            .unwrap_or(false)
+                    }),
+                    None => false,
+                };
+            }
+            match status.observed_at_ns {
+                Some(observed) if state.gate_max_age_ns > 0 && now >= observed => {
+                    now - observed < state.gate_max_age_ns
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+fn capture_gate_decision(
+    state: &State,
+    endpoint_id: &str,
+    gate_now: Option<u64>,
+) -> Result<(), ProtocolError> {
+    let Some(endpoint) = state.capture_endpoints.get(endpoint_id) else {
+        return Err(ProtocolError::new(ERR_NOT_AVAILABLE));
+    };
+    if state
+        .policy_privacy
+        .get(endpoint_id)
+        .copied()
+        .unwrap_or(endpoint.policy_blocked)
+    {
+        return Err(ProtocolError::new(ERR_NOT_AUTHORIZED));
+    }
+    if !state.physical_gate_enabled {
+        return match endpoint.physical_blocked {
+            Some(true) => Err(ProtocolError::new(ERR_NOT_AUTHORIZED)),
+            Some(false) => Ok(()),
+            None => Err(ProtocolError::new(ERR_AUTHORITY_UNAVAILABLE)),
+        };
+    }
+    let Some(now) = gate_now else {
+        return Err(ProtocolError::with_detail(
+            ERR_AUTHORITY_UNAVAILABLE,
+            "physical gate clock is unavailable",
+        ));
+    };
+    let Some(status) = state.gate_statuses.get(endpoint_id) else {
+        return Err(ProtocolError::new(ERR_AUTHORITY_UNAVAILABLE));
+    };
+    if !gate_status_current(state, status, now) {
+        return Err(ProtocolError::new(ERR_AUTHORITY_UNAVAILABLE));
+    }
+    match status.applicability {
+        PhysicalGateApplicability::NotApplicable => Ok(()),
+        PhysicalGateApplicability::Applicable => match status.hardware_gate {
+            Some(true) => Err(ProtocolError::new(ERR_NOT_AUTHORIZED)),
+            Some(false) => Ok(()),
+            None => Err(ProtocolError::new(ERR_AUTHORITY_UNAVAILABLE)),
+        },
+        PhysicalGateApplicability::Unknown => Err(ProtocolError::new(ERR_AUTHORITY_UNAVAILABLE)),
+    }
+}
+
+fn gate_receipt_fields(
+    state: &State,
+    endpoint_id: &str,
+    gate_now: Option<u64>,
+) -> (PhysicalGateApplicability, Option<bool>) {
+    if !state.physical_gate_enabled {
+        let physical = state
+            .capture_endpoints
+            .get(endpoint_id)
+            .and_then(|endpoint| endpoint.physical_blocked);
+        return (PhysicalGateApplicability::Applicable, physical);
+    }
+    let Some(status) = state.gate_statuses.get(endpoint_id) else {
+        return (PhysicalGateApplicability::Unknown, None);
+    };
+    let Some(now) = gate_now else {
+        return (PhysicalGateApplicability::Unknown, None);
+    };
+    if !gate_status_current(state, status, now) {
+        return (PhysicalGateApplicability::Unknown, None);
+    }
+    match status.applicability {
+        PhysicalGateApplicability::NotApplicable => {
+            (PhysicalGateApplicability::NotApplicable, None)
+        }
+        PhysicalGateApplicability::Applicable => {
+            (PhysicalGateApplicability::Applicable, status.hardware_gate)
+        }
+        PhysicalGateApplicability::Unknown => (PhysicalGateApplicability::Unknown, None),
+    }
+}
 
 fn ref_key(reference: &Ref) -> GraphRefKey {
     (
@@ -5292,6 +6271,7 @@ fn validate_media_confirmation(
     conn_id: u64,
     offer_id: &str,
     now: u64,
+    gate_now: Option<u64>,
 ) -> Result<(MediaOffer, AudioStream, Lease), ProtocolError> {
     let offer = state
         .media_offers
@@ -5321,14 +6301,7 @@ fn validate_media_confirmation(
     }
     if let Some(endpoint) = &stream.endpoint {
         if stream.category == StreamCategory::Capture {
-            let policy = privacy_blocked(state, &endpoint.id);
-            let physical = state
-                .capture_endpoints
-                .get(&endpoint.id)
-                .and_then(|item| item.physical_blocked);
-            if policy || physical == Some(true) {
-                return Err(ProtocolError::new(ERR_NOT_AUTHORIZED));
-            }
+            capture_gate_decision(state, &endpoint.id, gate_now)?;
         }
         if matches!(
             stream.category,
@@ -6794,19 +7767,6 @@ fn endpoint_ref_for_stream(
     Ok(endpoint.clone())
 }
 
-fn privacy_blocked(state: &State, endpoint_id: &str) -> bool {
-    state
-        .policy_privacy
-        .get(endpoint_id)
-        .copied()
-        .unwrap_or(false)
-        || state
-            .capture_endpoints
-            .get(endpoint_id)
-            .and_then(|item| item.physical_blocked)
-            == Some(true)
-}
-
 fn check_session_route_target(
     state: &State,
     conn: &ConnectionInfo,
@@ -6885,6 +7845,8 @@ fn execute_action(
     params: &ExecuteParams,
     generation: &str,
     now: u64,
+    gate_now: &dyn Fn() -> Option<u64>,
+    refresh_gate: &dyn Fn() -> Option<GatePoll>,
     undo: &mut Option<ActionUndo>,
 ) -> Result<Json, ProtocolError> {
     if params.meta.authority_generation != generation {
@@ -7015,19 +7977,44 @@ fn execute_action(
     match params.action.as_str() {
         "create_stream" => execute_create_stream(state, conn, params),
         "route" => execute_route(state, conn, params, now),
-        "open_playback" | "open_capture" | "open_monitor" => {
-            execute_open(state, backend, conn, &lease, params, now)
+        "open_playback" | "open_capture" | "open_monitor" => execute_open(
+            state,
+            backend,
+            conn,
+            &lease,
+            params,
+            now,
+            gate_now,
+            refresh_gate,
+        ),
+        "renew_media" => {
+            execute_renew_media(state, conn, &lease, params, now, gate_now, refresh_gate)
         }
-        "renew_media" => execute_renew_media(state, conn, &lease, params, now),
         "stop_media" => execute_stop_media(state, backend, conn, params, now),
         "close_stream" => execute_close_stream(state, backend, conn, params, now),
-        "set_session_route" => {
-            execute_session_route(state, backend, &effective_conn, &lease, params, now, undo)
-        }
+        "set_session_route" => execute_session_route(
+            state,
+            backend,
+            &effective_conn,
+            &lease,
+            params,
+            now,
+            gate_now,
+            refresh_gate,
+            undo,
+        ),
         "set_stream_level" => execute_stream_level(state, conn, &lease, params, now),
-        "set_hardware_level" | "set_profile" | "set_privacy_block" => {
-            execute_system_write(state, backend, conn, &lease, params, now, undo)
-        }
+        "set_hardware_level" | "set_profile" | "set_privacy_block" => execute_system_write(
+            state,
+            backend,
+            conn,
+            &lease,
+            params,
+            now,
+            gate_now,
+            refresh_gate,
+            undo,
+        ),
         "authorize_route_endpoint" => Err(ProtocolError::new(ERR_NOT_AUTHORIZED)),
         _ => Err(ProtocolError::new(ERR_UNSUPPORTED)),
     }
@@ -7306,6 +8293,7 @@ fn execute_close_stream(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_open(
     state: &mut State,
     backend: &dyn AudioGraphBackend,
@@ -7313,6 +8301,8 @@ fn execute_open(
     lease: &Lease,
     params: &ExecuteParams,
     now: u64,
+    gate_now: &dyn Fn() -> Option<u64>,
+    refresh_gate: &dyn Fn() -> Option<GatePoll>,
 ) -> Result<Json, ProtocolError> {
     let category =
         open_category(&params.action).ok_or_else(|| ProtocolError::new(ERR_UNSUPPORTED))?;
@@ -7350,19 +8340,10 @@ fn execute_open(
         return Err(ProtocolError::new(ERR_NOT_AVAILABLE));
     }
     if category == StreamCategory::Capture {
-        let policy = privacy_blocked(state, &endpoint.id);
-        if policy {
-            return Err(ProtocolError::new(ERR_NOT_AUTHORIZED));
+        if let Some(poll) = refresh_gate() {
+            state.apply_gate_poll(&poll, now);
         }
-        let physical = state
-            .capture_endpoints
-            .get(&endpoint.id)
-            .and_then(|item| item.physical_blocked);
-        match physical {
-            Some(true) => return Err(ProtocolError::new(ERR_NOT_AUTHORIZED)),
-            None => return Err(ProtocolError::new(ERR_AUTHORITY_UNAVAILABLE)),
-            Some(false) => {}
-        }
+        capture_gate_decision(state, &endpoint.id, gate_now())?;
         require_consent(state, conn, StreamCategory::Capture, &endpoint, now)?;
         check_reservation(
             state,
@@ -7518,10 +8499,20 @@ fn execute_renew_media(
     lease: &Lease,
     params: &ExecuteParams,
     now: u64,
+    gate_now: &dyn Fn() -> Option<u64>,
+    refresh_gate: &dyn Fn() -> Option<GatePoll>,
 ) -> Result<Json, ProtocolError> {
     let stream = stream_for_conn(state, conn, &params.target)?.clone();
     if stream.state != StreamState::Active {
         return Err(ProtocolError::new(ERR_NOT_READY));
+    }
+    if stream.category == StreamCategory::Capture {
+        if let Some(endpoint) = stream.endpoint.as_ref() {
+            if let Some(poll) = refresh_gate() {
+                state.apply_gate_poll(&poll, now);
+            }
+            capture_gate_decision(state, &endpoint.id, gate_now())?;
+        }
     }
     let previous: Ref = serde_json::from_value(
         params
@@ -7611,6 +8602,7 @@ fn execute_stream_level(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_system_write(
     state: &mut State,
     backend: &dyn AudioGraphBackend,
@@ -7618,6 +8610,8 @@ fn execute_system_write(
     lease: &Lease,
     params: &ExecuteParams,
     now: u64,
+    gate_now: &dyn Fn() -> Option<u64>,
+    refresh_gate: &dyn Fn() -> Option<GatePoll>,
     undo: &mut Option<ActionUndo>,
 ) -> Result<Json, ProtocolError> {
     if let Some(intent) = &lease.intent {
@@ -7769,7 +8763,8 @@ fn execute_system_write(
             for endpoint_id in &endpoint_ids {
                 revoke_endpoint_streams(state, backend, endpoint_id, now, None);
             }
-            let snapshot = match backend.set_profile(&card.reference, &profile) {
+            let backend_card = state.backend_ref(&card.reference);
+            let snapshot = match backend.set_profile(&backend_card, &profile) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     let record = RevocationReadback {
@@ -7810,7 +8805,12 @@ fn execute_system_write(
             state.capture_endpoints.retain(|_, item| {
                 item.card.as_ref().map(|card| card.id.as_str()) != Some(card.reference.id.as_str())
             });
-            state.load_graph(snapshot);
+            if state.physical_gate_enabled {
+                state.raw_refs.clear();
+                state.gate_statuses.clear();
+            } else {
+                state.load_graph(snapshot);
+            }
             for stream in state.streams.values_mut() {
                 if stream
                     .endpoint
@@ -7889,26 +8889,59 @@ fn execute_system_write(
                 .get(&params.target.id)
                 .map(|endpoint| endpoint.policy_blocked)
                 .unwrap_or(false);
+            let backend_target = state.backend_ref(&params.target);
             let readback = backend
-                .set_privacy_block(&params.target, blocked)
+                .set_privacy_block(&backend_target, blocked)
                 .map_err(backend_error)?;
             state
                 .policy_privacy
                 .insert(params.target.id.clone(), blocked);
-            if let Some(endpoint) = state.capture_endpoints.get_mut(&params.target.id) {
-                endpoint.policy_blocked = readback.policy_blocked;
-                endpoint.is_capture_allowed =
-                    !readback.policy_blocked && endpoint.physical_blocked == Some(false);
-            }
             let mut revoked = Vec::new();
             if blocked {
                 revoked = revoke_capture_endpoint(state, backend, &params.target.id, now);
             }
-            let physical = state
-                .capture_endpoints
-                .get(&params.target.id)
-                .and_then(|item| item.physical_blocked);
-            let capture_allowed = !blocked && physical == Some(false);
+            if let Some(poll) = refresh_gate() {
+                state.apply_gate_poll(&poll, now);
+            }
+            let (applicability, hardware_gate) =
+                gate_receipt_fields(state, &params.target.id, gate_now());
+            let physical = if applicability == PhysicalGateApplicability::Applicable {
+                hardware_gate
+            } else {
+                None
+            };
+            if let Some(endpoint) = state.capture_endpoints.get_mut(&params.target.id) {
+                endpoint.policy_blocked = readback.policy_blocked;
+                endpoint.physical_gate_applicability = Some(applicability);
+                endpoint.physical_blocked = physical;
+                endpoint.is_capture_allowed = endpoint_is_capture_allowed(
+                    readback.policy_blocked,
+                    physical,
+                    Some(applicability),
+                );
+            }
+            let capture_allowed =
+                endpoint_is_capture_allowed(readback.policy_blocked, physical, Some(applicability));
+            let stopped = revoked
+                .iter()
+                .filter(|record| record.result == "stopped")
+                .count();
+            let unproven = revoked.len() - stopped;
+            if unproven > 0 {
+                return Ok(json!({
+                    "status": "unknown",
+                    "error": "privacy_block_stop_unverified",
+                    "quarantined": true,
+                    "endpoint": params.target,
+                    "policy_blocked": readback.policy_blocked,
+                    "physical_gate_applicability": applicability,
+                    "hardware_gate": hardware_gate,
+                    "hardware_blocked": hardware_gate,
+                    "capture_allowed": capture_allowed,
+                    "stopped": stopped,
+                    "unproven": unproven,
+                }));
+            }
             *undo = Some(ActionUndo::Graph(GraphUndo::Privacy {
                 endpoint: params.target.clone(),
                 previous_policy,
@@ -7917,15 +8950,18 @@ fn execute_system_write(
                 "status": "applied",
                 "endpoint": params.target,
                 "policy_blocked": readback.policy_blocked,
-                "hardware_blocked": physical,
+                "physical_gate_applicability": applicability,
+                "hardware_gate": hardware_gate,
+                "hardware_blocked": hardware_gate,
                 "capture_allowed": capture_allowed,
-                "stopped": revoked.len(),
+                "stopped": stopped,
             }))
         }
         _ => Err(ProtocolError::new(ERR_UNSUPPORTED)),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_session_route(
     state: &mut State,
     backend: &dyn AudioGraphBackend,
@@ -7933,6 +8969,8 @@ fn execute_session_route(
     lease: &Lease,
     params: &ExecuteParams,
     now: u64,
+    gate_now: &dyn Fn() -> Option<u64>,
+    refresh_gate: &dyn Fn() -> Option<GatePoll>,
     undo: &mut Option<ActionUndo>,
 ) -> Result<Json, ProtocolError> {
     let intent = params
@@ -8036,9 +9074,10 @@ fn execute_session_route(
             )?;
         }
         if stream.state == StreamState::Active && stream.category == StreamCategory::Capture {
-            if privacy_blocked(state, &endpoint.id) {
-                return Err(ProtocolError::new(ERR_NOT_AUTHORIZED));
+            if let Some(poll) = refresh_gate() {
+                state.apply_gate_poll(&poll, now);
             }
+            capture_gate_decision(state, &endpoint.id, gate_now())?;
             check_card_exclusivity(state, conn, &endpoint)?;
             check_reservation(state, StreamCategory::Capture, &endpoint.id, stream_id)?;
         }
@@ -8047,8 +9086,9 @@ fn execute_session_route(
     for stream_id in &affected {
         let stream = state.streams.get(stream_id).unwrap().clone();
         if stream.state == StreamState::Active {
+            let backend_endpoint = state.backend_ref(&endpoint);
             let result = backend
-                .switch_route(stream_id, &endpoint)
+                .switch_route(stream_id, &backend_endpoint)
                 .map_err(backend_error)?;
             graph_changed = true;
             if !result.verified {
@@ -8102,8 +9142,9 @@ fn execute_session_route(
         switched.push(json!({"stream": stream.reference, "state": stream.state}));
     }
     if affected.is_empty() {
+        let backend_endpoint = state.backend_ref(&endpoint);
         let result = backend
-            .set_session_default(&route.reference.id, direction, &endpoint)
+            .set_session_default(&route.reference.id, direction, &backend_endpoint)
             .map_err(backend_error)?;
         graph_changed = true;
         if !result.verified {
@@ -8225,26 +9266,37 @@ fn withdraw_graph(state: &mut State, undo: GraphUndo) -> Result<(), ProtocolErro
             }
         }
         GraphUndo::Profile { card, previous } => {
+            let backend_card = state.backend_ref(&card);
             let snapshot = backend
-                .set_profile(&card, &previous)
+                .set_profile(&backend_card, &previous)
                 .map_err(backend_error)?;
             state.retire_card_graph(&card.id);
-            state.replace_graph(snapshot);
+            if state.physical_gate_enabled {
+                state.raw_refs.clear();
+                state.gate_statuses.clear();
+                state.replace_graph(GraphSnapshot::empty());
+            } else {
+                state.replace_graph(snapshot);
+            }
         }
         GraphUndo::Privacy {
             endpoint,
             previous_policy,
         } => {
+            let backend_endpoint = state.backend_ref(&endpoint);
             let readback = backend
-                .set_privacy_block(&endpoint, previous_policy)
+                .set_privacy_block(&backend_endpoint, previous_policy)
                 .map_err(backend_error)?;
             state
                 .policy_privacy
                 .insert(endpoint.id.clone(), previous_policy);
             if let Some(capture) = state.capture_endpoints.get_mut(&endpoint.id) {
                 capture.policy_blocked = readback.policy_blocked;
-                capture.is_capture_allowed =
-                    !readback.policy_blocked && capture.physical_blocked == Some(false);
+                capture.is_capture_allowed = endpoint_is_capture_allowed(
+                    readback.policy_blocked,
+                    capture.physical_blocked,
+                    capture.physical_gate_applicability,
+                );
             }
         }
         GraphUndo::SessionRoute {
@@ -8258,8 +9310,9 @@ fn withdraw_graph(state: &mut State, undo: GraphUndo) -> Result<(), ProtocolErro
         } => {
             for previous_stream in &previous_streams {
                 if let Some(old_endpoint) = previous_stream.endpoint.as_ref() {
+                    let backend_endpoint = state.backend_ref(old_endpoint);
                     let result = backend
-                        .switch_route(&previous_stream.reference.id, old_endpoint)
+                        .switch_route(&previous_stream.reference.id, &backend_endpoint)
                         .map_err(backend_error)?;
                     if !result.verified {
                         return Err(ProtocolError::with_detail(
@@ -8283,8 +9336,9 @@ fn withdraw_graph(state: &mut State, undo: GraphUndo) -> Result<(), ProtocolErro
                         "session default cannot be withdrawn because no previous endpoint was recorded",
                     ));
                 };
+                let backend_previous = state.backend_ref(previous);
                 let result = backend
-                    .set_session_default(&route.id, direction, previous)
+                    .set_session_default(&route.id, direction, &backend_previous)
                     .map_err(backend_error)?;
                 if !result.verified {
                     return Err(ProtocolError::with_detail(
@@ -8802,6 +9856,7 @@ fn build_readback(
     state: &State,
     conn: &ConnectionInfo,
     now: u64,
+    gate_now: Option<u64>,
     filter: Option<&Ref>,
 ) -> Result<Readback, ProtocolError> {
     let Some(context) = &conn.context else {
@@ -8844,8 +9899,22 @@ fn build_readback(
                 .get(&endpoint.reference.id)
                 .copied()
                 .unwrap_or(endpoint.policy_blocked);
-            endpoint.is_capture_allowed =
-                !endpoint.policy_blocked && endpoint.physical_blocked == Some(false);
+            if state.physical_gate_enabled {
+                let (applicability, hardware_gate) =
+                    gate_receipt_fields(state, &endpoint.reference.id, gate_now);
+                endpoint.physical_gate_applicability = Some(applicability);
+                endpoint.physical_blocked =
+                    if applicability == PhysicalGateApplicability::Applicable {
+                        hardware_gate
+                    } else {
+                        None
+                    };
+            }
+            endpoint.is_capture_allowed = endpoint_is_capture_allowed(
+                endpoint.policy_blocked,
+                endpoint.physical_blocked,
+                endpoint.physical_gate_applicability,
+            );
             readback
                 .capture_endpoints
                 .insert(endpoint.reference.id.clone(), endpoint);

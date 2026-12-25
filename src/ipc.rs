@@ -24,7 +24,7 @@ use crate::protocol::{
     ERR_INVALID_ARGUMENT, ERR_NOT_AUTHORIZED, ERR_UNAUTHENTICATED, ERR_UNSUPPORTED,
     METHOD_ACQUIRE_DELEGATED_ROUTE, METHOD_CANCEL_ROUTE_DELEGATION, METHOD_FINISH_ROUTE_DELEGATION,
     METHOD_GET_ROUTE_DELEGATION, METHOD_PREPARE_ROUTE_DELEGATION, METHOD_REGISTER_ROUTE_DELEGATE,
-    METHOD_REGISTER_ROUTE_REQUEST,
+    METHOD_REGISTER_ROUTE_REQUEST, METHOD_TAKE_MEDIA_HANDLE,
 };
 
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -751,6 +751,15 @@ fn handle_control_connection(
                 continue;
             }
         };
+        let media_offer = if request.method == METHOD_TAKE_MEDIA_HANDLE {
+            request
+                .params
+                .get("media_offer")
+                .and_then(Json::as_str)
+                .map(str::to_string)
+        } else {
+            None
+        };
         let (response, fd) = dispatch_control(&authority, conn_id, request);
         let fd_list = fd
             .as_ref()
@@ -765,8 +774,9 @@ fn handle_control_connection(
             continue;
         }
         let bytes = serde_json::to_vec(&response).unwrap_or_default();
-        match deliver_media_fd_response(&authority, || send_message(&mut stream, &bytes, &fd_list))
-        {
+        match deliver_media_fd_response(&authority, media_offer.as_deref(), || {
+            send_message(&mut stream, &bytes, &fd_list)
+        }) {
             FdDelivery::Sent => {}
             FdDelivery::Disconnected => break,
             FdDelivery::Sealed(error) => {
@@ -793,9 +803,10 @@ enum FdDelivery {
 /// window between the gate and the kernel transfer.
 fn deliver_media_fd_response(
     authority: &AudioAuthority,
+    offer_id: Option<&str>,
     write: impl FnOnce() -> Result<(), IpcError>,
 ) -> FdDelivery {
-    match authority.with_media_send_gate(write) {
+    match authority.with_media_send_gate(offer_id, write) {
         Ok(Ok(())) => FdDelivery::Sent,
         Ok(Err(_)) => FdDelivery::Disconnected,
         Err(error) => FdDelivery::Sealed(error),
@@ -1199,7 +1210,7 @@ mod tests {
         let sender = thread::spawn({
             let authority = authority.clone();
             move || {
-                deliver_media_fd_response(&authority, || {
+                deliver_media_fd_response(&authority, None, || {
                     entered_tx.send(()).expect("signal blocked write");
                     release_rx.recv().expect("wait for write release");
                     Ok(())
@@ -1239,7 +1250,7 @@ mod tests {
         let authority = authority_with_open_gate();
         authority.begin_local_seal("sealed before media fd delivery");
         let called = AtomicBool::new(false);
-        let outcome = deliver_media_fd_response(&authority, || {
+        let outcome = deliver_media_fd_response(&authority, None, || {
             called.store(true, Ordering::SeqCst);
             Ok(())
         });

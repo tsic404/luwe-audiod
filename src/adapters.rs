@@ -48,6 +48,12 @@ pub struct GraphSnapshot {
     pub hardware_controls: Vec<HardwareControl>,
     #[serde(default)]
     pub provenance: Vec<GraphObjectProvenance>,
+    #[serde(default, skip_serializing)]
+    pub raw_nodes: Vec<RawGraphNode>,
+    #[serde(default, skip_serializing)]
+    pub raw_links: Vec<RawGraphLink>,
+    #[serde(default, skip_serializing)]
+    pub raw_enumeration_complete: bool,
 }
 
 impl GraphSnapshot {
@@ -61,6 +67,9 @@ impl GraphSnapshot {
             monitor_endpoints: Vec::new(),
             hardware_controls: Vec::new(),
             provenance: Vec::new(),
+            raw_nodes: Vec::new(),
+            raw_links: Vec::new(),
+            raw_enumeration_complete: false,
         }
     }
 
@@ -113,6 +122,32 @@ impl GraphSnapshot {
             && self.hardware_controls.is_empty()
             && self.provenance.is_empty()
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RawGraphNode {
+    pub node_id: u64,
+    pub media_class: String,
+    #[serde(default)]
+    pub device_id: Option<u64>,
+    #[serde(default)]
+    pub serial: Option<u64>,
+    #[serde(default)]
+    pub input_ports: u32,
+    #[serde(default)]
+    pub output_ports: u32,
+    #[serde(default)]
+    pub self_generated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RawGraphLink {
+    pub output_node_id: u64,
+    #[serde(default)]
+    pub output_port_id: u64,
+    pub input_node_id: u64,
+    #[serde(default)]
+    pub input_port_id: u64,
 }
 
 impl Default for GraphSnapshot {
@@ -226,6 +261,7 @@ pub trait AudioGraphBackend: Send + Sync {
         endpoint: &Ref,
         blocked: bool,
     ) -> Result<PrivacyGateReadback, BackendError>;
+    fn install_media_submit_gate(&self, _gate: Option<MediaSubmitGate>) {}
     fn restart(&self) -> Result<GraphSnapshot, BackendError>;
     fn restart_until(&self, deadline: Instant) -> Result<GraphSnapshot, BackendError> {
         let _ = deadline;
@@ -280,6 +316,7 @@ pub fn request_supervisor_stop_until(
 
 pub struct FixtureBackend {
     state: Mutex<FixtureState>,
+    submit_gate: Mutex<Option<MediaSubmitGate>>,
 }
 
 struct FixtureState {
@@ -299,6 +336,7 @@ struct FixtureState {
     commit_stream_delay: Option<Duration>,
     commit_stream_calls: usize,
     hardware_level_delay: Option<Duration>,
+    privacy_block_delay: Option<Duration>,
     hardware_level_calls: usize,
     restart_delay: Option<Duration>,
     restart_failure: Option<String>,
@@ -308,6 +346,8 @@ struct OpenFixtureStream {
     service_end: OwnedFd,
     link_id: String,
     committed: bool,
+    endpoint: Ref,
+    category: StreamCategory,
 }
 
 impl FixtureBackend {
@@ -330,11 +370,17 @@ impl FixtureBackend {
                 commit_stream_delay: None,
                 commit_stream_calls: 0,
                 hardware_level_delay: None,
+                privacy_block_delay: None,
                 hardware_level_calls: 0,
                 restart_delay: None,
                 restart_failure: None,
             }),
+            submit_gate: Mutex::new(None),
         }
+    }
+
+    pub fn install_media_submit_gate(&self, gate: Option<MediaSubmitGate>) {
+        *self.submit_gate.lock().unwrap() = gate;
     }
 
     pub fn set_profile_failure(&self, failure: Option<&str>) {
@@ -379,6 +425,10 @@ impl FixtureBackend {
 
     pub fn set_hardware_level_delay(&self, delay: Option<Duration>) {
         self.state.lock().unwrap().hardware_level_delay = delay;
+    }
+
+    pub fn set_privacy_block_delay(&self, delay: Option<Duration>) {
+        self.state.lock().unwrap().privacy_block_delay = delay;
     }
 
     pub fn set_restart_delay(&self, delay: Option<Duration>) {
@@ -529,11 +579,15 @@ impl AudioGraphBackend for FixtureBackend {
         Ok(state.graph.clone())
     }
 
+    fn install_media_submit_gate(&self, gate: Option<MediaSubmitGate>) {
+        FixtureBackend::install_media_submit_gate(self, gate);
+    }
+
     fn open_stream(
         &self,
         stream_id: &str,
-        _endpoint: &Ref,
-        _category: StreamCategory,
+        endpoint: &Ref,
+        category: StreamCategory,
     ) -> Result<GraphHandle, BackendError> {
         let open_delay = {
             let mut state = self.state.lock().unwrap();
@@ -553,6 +607,8 @@ impl AudioGraphBackend for FixtureBackend {
                 service_end,
                 link_id: link_id.clone(),
                 committed: false,
+                endpoint: endpoint.clone(),
+                category,
             },
         );
         Ok(GraphHandle {
@@ -571,6 +627,22 @@ impl AudioGraphBackend for FixtureBackend {
         };
         if let Some(delay) = commit_delay {
             std::thread::sleep(delay);
+        }
+        let (endpoint, category) = {
+            let state = self.state.lock().unwrap();
+            let Some(stream) = state.open_streams.get(stream_id) else {
+                return Err(BackendError::unavailable("no prepared media endpoint"));
+            };
+            (stream.endpoint.clone(), stream.category)
+        };
+        if category == StreamCategory::Capture {
+            if let Some(gate) = self.submit_gate.lock().unwrap().clone() {
+                if !gate(&endpoint.id) {
+                    return Err(BackendError::unavailable(
+                        "capture physical gate is not open at media submission",
+                    ));
+                }
+            }
         }
         let mut state = self.state.lock().unwrap();
         let Some(stream) = state.open_streams.get_mut(stream_id) else {
@@ -844,6 +916,9 @@ impl AudioGraphBackend for FixtureBackend {
         endpoint: &Ref,
         blocked: bool,
     ) -> Result<PrivacyGateReadback, BackendError> {
+        if let Some(delay) = self.state.lock().unwrap().privacy_block_delay {
+            std::thread::sleep(delay);
+        }
         let state = self.state.lock().unwrap();
         let physical = state
             .graph
@@ -1732,6 +1807,7 @@ struct ParsedDevice {
     card_name: String,
     active_index: Option<u64>,
     verified_serial: Option<u64>,
+    raw_serial: Option<u64>,
     profile_confirmed: bool,
     profiles: Vec<BuiltProfile>,
 }
@@ -1743,6 +1819,7 @@ struct EndpointRecord {
     node_id: u64,
     serial: String,
     verified_serial: Option<u64>,
+    raw_node_id: u64,
     display_name: String,
     device_id: Option<u64>,
     active_index: Option<u64>,
@@ -1829,6 +1906,18 @@ struct SystemInventory {
 }
 
 fn parse_inventory(objects: &[Json]) -> SystemInventory {
+    fn opaque_locator(label: &str) -> String {
+        let mut first: u64 = 0xcbf29ce484222325;
+        let mut second: u64 = 0x84222325cbf29ce4;
+        for byte in label.bytes() {
+            first ^= byte as u64;
+            first = first.wrapping_mul(0x100000001b3);
+            second = second.rotate_left(7) ^ (first ^ byte as u64);
+            second = second.wrapping_mul(0x100000001b3);
+        }
+        format!("{first:016x}{second:016x}")
+    }
+
     let mut metadata = BTreeMap::new();
     for obj in objects {
         if object_type(obj) != Some("PipeWire:Interface:Metadata") {
@@ -1886,16 +1975,11 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
         let verified_serial = props
             .and_then(|item| item.get("object.serial"))
             .and_then(json_u64);
-        let serial = verified_serial
-            .or_else(|| {
-                props
-                    .and_then(|item| item.get("object.id"))
-                    .and_then(json_u64)
-            })
-            .unwrap_or(id)
-            .to_string();
-        let card_id = format!("card-{id}");
-        let card_generation = format!("pw-dev-{id}-{serial}");
+        let raw_identity = verified_serial
+            .map(|serial| format!("serial-{serial}-device-{id}"))
+            .unwrap_or_else(|| format!("device-{id}"));
+        let card_id = opaque_locator(&format!("raw-card:{raw_identity}"));
+        let card_generation = opaque_locator(&format!("raw-card-generation:{raw_identity}"));
         let card_ref = Ref::new("audio_card", &card_id, &card_generation);
         let card_name = visible_name(
             props,
@@ -1927,11 +2011,10 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                 .filter(|value| !value.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| fallback_name.clone());
-            let profile_key = format!("{}-{index}", sanitize_token(&fallback_name));
-            let generation = format!("pw-dev-{id}-{serial}-profile-{index}");
+            let generation = opaque_locator(&format!("raw-profile:{raw_identity}:{index}"));
             let reference = Ref::new(
                 "audio_profile",
-                &format!("{card_id}-profile-{profile_key}"),
+                &opaque_locator(&format!("raw-profile-id:{raw_identity}:{index}")),
                 &generation,
             );
             profiles.push(BuiltProfile {
@@ -1965,6 +2048,7 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             active_index,
             verified_serial,
             profile_confirmed,
+            raw_serial: verified_serial,
             profiles,
         });
     }
@@ -1977,11 +2061,14 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
     let mut node_names: BTreeMap<u64, String> = BTreeMap::new();
     let mut managed_nodes: Vec<ManagedNode> = Vec::new();
     let mut endpoint_records: Vec<EndpointRecord> = Vec::new();
+    let mut raw_nodes: Vec<RawGraphNode> = Vec::new();
+    let mut raw_enumeration_complete = true;
     for obj in objects {
         if object_type(obj) != Some("PipeWire:Interface:Node") {
             continue;
         }
         let Some(id) = object_id(obj) else {
+            raw_enumeration_complete = false;
             continue;
         };
         let props = props_of(obj);
@@ -1997,6 +2084,26 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             raw_node_name
         };
         node_names.insert(id, raw_node_name.clone());
+        let media_class = props
+            .and_then(|item| item.get("media.class"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string();
+        let raw_serial = props
+            .and_then(|item| item.get("object.serial"))
+            .and_then(json_u64);
+        let raw_device_id = props
+            .and_then(|item| item.get("device.id"))
+            .and_then(json_u64);
+        let node_info = RawGraphNode {
+            node_id: id,
+            media_class: media_class.clone(),
+            device_id: raw_device_id,
+            serial: raw_serial,
+            input_ports: 0,
+            output_ports: 0,
+            self_generated: false,
+        };
         let advertised_managed = props
             .and_then(|item| item.get(MANAGED_NODE_PROP))
             .and_then(json_bool)
@@ -2011,13 +2118,11 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                     .and_then(Json::as_str)
                     .map(str::to_string),
             });
+            raw_nodes.push(node_info);
             continue;
         }
-        let media_class = props
-            .and_then(|item| item.get("media.class"))
-            .and_then(Json::as_str)
-            .unwrap_or("");
-        let kind = match media_class {
+        raw_nodes.push(node_info);
+        let kind = match media_class.as_str() {
             "Audio/Sink" | "Audio/Output" => StreamCategory::Playback,
             "Audio/Source" | "Audio/Source/Virtual" | "Audio/Input" => StreamCategory::Capture,
             _ => continue,
@@ -2057,12 +2162,32 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
         });
         let card_ref = device.map(|item| item.card_ref.clone());
         let (endpoint_id, endpoint_kind, port_suffix) = match kind {
-            StreamCategory::Playback => ("sink", "playback_endpoint", "out"),
-            StreamCategory::Capture => ("source", "capture_endpoint", "in"),
+            StreamCategory::Playback => (format!("sink-{id}"), "playback_endpoint", "out"),
+            StreamCategory::Capture => {
+                let identity = verified_serial
+                    .map(|serial| format!("serial-{serial}-device-{}", device_id.unwrap_or(0)))
+                    .unwrap_or_else(|| format!("node-{id}"));
+                (
+                    opaque_locator(&format!("raw-capture:{identity}")),
+                    "capture_endpoint",
+                    "in",
+                )
+            }
             StreamCategory::Monitor => continue,
         };
-        let generation = format!("pw-{id}-{serial}-p{}", active_index.unwrap_or(0));
-        let reference = Ref::new(endpoint_kind, &format!("{endpoint_id}-{id}"), &generation);
+        let generation = match kind {
+            StreamCategory::Capture => {
+                let identity = verified_serial
+                    .map(|serial| format!("serial-{serial}-device-{}", device_id.unwrap_or(0)))
+                    .unwrap_or_else(|| format!("node-{id}"));
+                opaque_locator(&format!(
+                    "raw-capture-generation:{identity}:p{}",
+                    active_index.unwrap_or(0)
+                ))
+            }
+            _ => format!("pw-{id}-{serial}-p{}", active_index.unwrap_or(0)),
+        };
+        let reference = Ref::new(endpoint_kind, &endpoint_id, &generation);
         let display_name = visible_name(
             props,
             &["node.description", "node.nick"],
@@ -2096,6 +2221,7 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             node_id: id,
             serial,
             verified_serial,
+            raw_node_id: id,
             display_name,
             device_id,
             active_index,
@@ -2118,12 +2244,15 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             .and_then(|item| item.get("node.id"))
             .and_then(json_u64)
         else {
+            raw_enumeration_complete = false;
             continue;
         };
         let Some(node_name) = node_names.get(&node_id).cloned() else {
+            raw_enumeration_complete = false;
             continue;
         };
         let Some(port_id) = object_id(obj) else {
+            raw_enumeration_complete = false;
             continue;
         };
         let port_index = props
@@ -2137,6 +2266,7 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             .trim()
             .to_string();
         if name.is_empty() {
+            raw_enumeration_complete = false;
             continue;
         }
         let direction = props
@@ -2161,6 +2291,21 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
         });
     }
     ports.sort_by_key(|port| (port.node_id, port.port_index, port.port_id));
+    for port in &ports {
+        if port.is_monitor {
+            continue;
+        }
+        if let Some(node) = raw_nodes
+            .iter_mut()
+            .find(|node| node.node_id == port.node_id)
+        {
+            if port.is_output {
+                node.output_ports += 1;
+            } else {
+                node.input_ports += 1;
+            }
+        }
+    }
 
     let mut links = Vec::new();
     for obj in objects {
@@ -2168,30 +2313,35 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             continue;
         }
         let Some(link_id) = object_id(obj) else {
+            raw_enumeration_complete = false;
             continue;
         };
         let Some(output_node_id) = link_value(
             obj,
             &["output-node-id", "link.output-node-id", "link.output.node"],
         ) else {
+            raw_enumeration_complete = false;
             continue;
         };
         let Some(output_port_id) = link_value(
             obj,
             &["output-port-id", "link.output-port-id", "link.output.port"],
         ) else {
+            raw_enumeration_complete = false;
             continue;
         };
         let Some(input_node_id) = link_value(
             obj,
             &["input-node-id", "link.input-node-id", "link.input.node"],
         ) else {
+            raw_enumeration_complete = false;
             continue;
         };
         let Some(input_port_id) = link_value(
             obj,
             &["input-port-id", "link.input-port-id", "link.input.port"],
         ) else {
+            raw_enumeration_complete = false;
             continue;
         };
         links.push(LinkInfo {
@@ -2203,7 +2353,40 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
         });
     }
 
+    let node_ids: BTreeSet<u64> = raw_nodes.iter().map(|node| node.node_id).collect();
+    let port_ids: BTreeSet<u64> = ports.iter().map(|port| port.port_id).collect();
+    for link in &links {
+        if !node_ids.contains(&link.output_node_id)
+            || !node_ids.contains(&link.input_node_id)
+            || !port_ids.contains(&link.output_port_id)
+            || !port_ids.contains(&link.input_port_id)
+        {
+            raw_enumeration_complete = false;
+        }
+    }
+    let incoming_nodes: BTreeSet<u64> = links.iter().map(|link| link.input_node_id).collect();
+    for node in &mut raw_nodes {
+        node.self_generated = raw_enumeration_complete
+            && node.device_id.is_none()
+            && node.input_ports == 0
+            && !incoming_nodes.contains(&node.node_id)
+            && matches!(
+                node.media_class.as_str(),
+                "Audio/Source" | "Audio/Source/Virtual" | "Audio/Input"
+            );
+    }
     let mut graph = GraphSnapshot::empty();
+    graph.raw_nodes = raw_nodes;
+    graph.raw_links = links
+        .iter()
+        .map(|link| RawGraphLink {
+            output_node_id: link.output_node_id,
+            output_port_id: link.output_port_id,
+            input_node_id: link.input_node_id,
+            input_port_id: link.input_port_id,
+        })
+        .collect();
+    graph.raw_enumeration_complete = raw_enumeration_complete;
     let mut device_bindings: BTreeMap<String, DeviceBinding> = BTreeMap::new();
     let mut profile_bindings: BTreeMap<String, ProfileBinding> = BTreeMap::new();
     for device in &devices {
@@ -2219,6 +2402,7 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             name: device.card_name.clone(),
             active_profile,
             hardware_generation: device.card_ref.generation.clone(),
+            raw_serial: device.raw_serial,
         });
         graph.set_provenance(
             &device.card_ref,
@@ -2346,6 +2530,9 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                     policy_blocked: privacy_blocked,
                     physical_blocked: None,
                     is_capture_allowed: false,
+                    physical_gate_applicability: None,
+                    raw_serial: record.verified_serial,
+                    raw_node_id: Some(record.raw_node_id),
                 });
                 graph.set_provenance(
                     &record.reference,
@@ -2621,12 +2808,23 @@ pub trait MediaBridgeSession: Send + Sync {
     }
 }
 
+pub type MediaSubmitGate = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub trait MediaBridge: Send + Sync {
     fn start(
         &self,
         category: StreamCategory,
         node_name: &str,
         media_peer: &OwnedFd,
+    ) -> Result<Box<dyn MediaBridgeSession>, BackendError> {
+        self.start_with_gate(category, node_name, media_peer, None)
+    }
+    fn start_with_gate(
+        &self,
+        category: StreamCategory,
+        node_name: &str,
+        media_peer: &OwnedFd,
+        gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<Box<dyn MediaBridgeSession>, BackendError>;
 }
 
@@ -3308,11 +3506,12 @@ impl Drop for PipeWireBridgeSession {
 }
 
 impl MediaBridge for PipeWireMediaBridge {
-    fn start(
+    fn start_with_gate(
         &self,
         category: StreamCategory,
         node_name: &str,
         media_peer: &OwnedFd,
+        submit_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<Box<dyn MediaBridgeSession>, BackendError> {
         let env = pipewire_environment(self.runtime_dir.clone(), self.remote.as_deref())?;
         let mode = match category {
@@ -3385,6 +3584,11 @@ impl MediaBridge for PipeWireMediaBridge {
                                     };
                                     if count == 0 {
                                         break;
+                                    }
+                                    if let Some(gate) = submit_gate.as_ref() {
+                                        if !gate() {
+                                            break;
+                                        }
                                     }
                                     // SAFETY: thread_fd is an open socket descriptor owned by this thread.
                                     let sent = unsafe {
@@ -3515,11 +3719,12 @@ impl RecordingMediaBridge {
 }
 
 impl MediaBridge for RecordingMediaBridge {
-    fn start(
+    fn start_with_gate(
         &self,
         category: StreamCategory,
         node_name: &str,
         media_peer: &OwnedFd,
+        _submit_gate: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<Box<dyn MediaBridgeSession>, BackendError> {
         let thread_fd = dup_fd(media_peer)?;
         let peer = dup_fd(media_peer)?;
@@ -3594,6 +3799,7 @@ pub struct SystemBackend {
     remote: Option<String>,
     media_bridge: Arc<dyn MediaBridge>,
     recording_bridge: Option<Arc<RecordingMediaBridge>>,
+    submit_gate: Mutex<Option<MediaSubmitGate>>,
     state: Mutex<SystemState>,
 }
 
@@ -3616,6 +3822,7 @@ impl SystemBackend {
             remote,
             media_bridge,
             recording_bridge: None,
+            submit_gate: Mutex::new(None),
             state: Mutex::new(SystemState::default()),
         }
     }
@@ -3642,6 +3849,7 @@ impl SystemBackend {
             remote: None,
             media_bridge: recording.clone(),
             recording_bridge: Some(recording),
+            submit_gate: Mutex::new(None),
             state: Mutex::new(SystemState::default()),
         }
     }
@@ -3659,8 +3867,13 @@ impl SystemBackend {
             remote: None,
             media_bridge,
             recording_bridge: None,
+            submit_gate: Mutex::new(None),
             state: Mutex::new(SystemState::default()),
         }
+    }
+
+    pub fn install_media_submit_gate(&self, gate: Option<MediaSubmitGate>) {
+        *self.submit_gate.lock().unwrap() = gate;
     }
 
     pub fn recording_bridge(&self) -> Option<Arc<RecordingMediaBridge>> {
@@ -3985,6 +4198,10 @@ impl Default for SystemBackend {
 }
 
 impl AudioGraphBackend for SystemBackend {
+    fn install_media_submit_gate(&self, gate: Option<MediaSubmitGate>) {
+        SystemBackend::install_media_submit_gate(self, gate);
+    }
+
     fn read_graph(&self) -> Result<GraphSnapshot, BackendError> {
         Ok(self.inventory()?.graph)
     }
@@ -4194,10 +4411,19 @@ impl AudioGraphBackend for SystemBackend {
                         .ok_or_else(|| BackendError::failed("media endpoint unavailable"))?,
                 )?
             };
-            Some(
-                self.media_bridge
-                    .start(category, &stream_node_name, &media_peer)?,
-            )
+            Some(self.media_bridge.start_with_gate(
+                category,
+                &stream_node_name,
+                &media_peer,
+                if category == StreamCategory::Capture {
+                    self.submit_gate.lock().unwrap().clone().map(|gate| {
+                        let endpoint_id = endpoint.id.clone();
+                        Arc::new(move || gate(&endpoint_id)) as Arc<dyn Fn() -> bool + Send + Sync>
+                    })
+                } else {
+                    None
+                },
+            )?)
         };
         if let Some(stream) = self.state.lock().unwrap().streams.get_mut(stream_id) {
             if let Some(session) = bridge_session {
@@ -5570,6 +5796,7 @@ mod command_runner_tests {
             remote: None,
             media_bridge: Arc::new(RecordingMediaBridge::default()),
             recording_bridge: None,
+            submit_gate: Mutex::new(None),
             state: Mutex::new(SystemState::default()),
         };
         let started = Instant::now();
