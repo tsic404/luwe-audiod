@@ -807,6 +807,168 @@ fn system_backend_reads_graph_and_policy_metadata() {
 }
 
 #[test]
+fn system_backend_parser_records_graph_provenance_and_placeholders() {
+    let (_graph, backend) = setup();
+    let snapshot = backend.read_graph().unwrap();
+    let card = snapshot
+        .cards
+        .iter()
+        .find(|item| item.reference.id == "card-10")
+        .expect("card-10");
+    let card_prov = snapshot
+        .provenance_for(&card.reference)
+        .expect("card provenance");
+    assert_eq!(card_prov.serial, Some(100));
+    assert!(card_prov.profile_confirmed);
+
+    let playback = snapshot
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "sink-20")
+        .expect("sink-20");
+    let playback_prov = snapshot
+        .provenance_for(&playback.reference)
+        .expect("playback provenance");
+    assert_eq!(playback_prov.serial, Some(200));
+    assert!(playback_prov.profile_confirmed);
+    let control = playback.control_ref.as_ref().expect("sink-20 control");
+    let control_prov = snapshot
+        .provenance_for(control)
+        .expect("control provenance");
+    assert_eq!(control_prov.serial, Some(200));
+    assert!(control_prov.profile_confirmed);
+
+    let capture = snapshot
+        .capture_endpoints
+        .iter()
+        .find(|item| item.reference.id == "source-21")
+        .expect("source-21");
+    let capture_prov = snapshot
+        .provenance_for(&capture.reference)
+        .expect("capture provenance");
+    assert_eq!(capture_prov.serial, Some(201));
+    assert!(capture_prov.profile_confirmed);
+
+    let monitor = snapshot
+        .monitor_endpoints
+        .iter()
+        .find(|item| item.reference.id == "monitor-20")
+        .expect("monitor-20");
+    let monitor_prov = snapshot
+        .provenance_for(&monitor.reference)
+        .expect("monitor provenance");
+    assert_eq!(monitor_prov.serial, Some(200));
+    assert!(monitor_prov.profile_confirmed);
+
+    // Missing object.serial falls back in the generation string, but the
+    // parser must not report that fallback as a verified serial; missing
+    // active Profile is an unconfirmed p0 placeholder.
+    let (graph, backend) = setup();
+    {
+        let mut guard = graph.lock().unwrap();
+        for obj in &mut guard.objects {
+            let id = obj.get("id").and_then(Json::as_u64);
+            if id == Some(10) {
+                if let Some(props) = obj.pointer_mut("/info/props").and_then(Json::as_object_mut) {
+                    props.remove("object.serial");
+                }
+                if let Some(params) = obj
+                    .pointer_mut("/info/params")
+                    .and_then(Json::as_object_mut)
+                {
+                    params.remove("Profile");
+                }
+            }
+            if id == Some(20) {
+                if let Some(props) = obj.pointer_mut("/info/props").and_then(Json::as_object_mut) {
+                    props.remove("object.serial");
+                }
+            }
+        }
+    }
+    let snapshot = backend.read_graph().unwrap();
+    let card = snapshot
+        .cards
+        .iter()
+        .find(|item| item.reference.id == "card-10")
+        .expect("fallback card-10");
+    let card_prov = snapshot
+        .provenance_for(&card.reference)
+        .expect("fallback card provenance");
+    assert_eq!(card_prov.serial, None);
+    assert!(!card_prov.profile_confirmed);
+    let playback = snapshot
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "sink-20")
+        .expect("fallback sink-20");
+    assert!(playback.reference.generation.ends_with("-p0"));
+    let playback_prov = snapshot
+        .provenance_for(&playback.reference)
+        .expect("fallback playback provenance");
+    assert_eq!(playback_prov.serial, None);
+    assert!(!playback_prov.profile_confirmed);
+
+    // A real active Profile at index 0 is confirmed even though its endpoint
+    // generation also ends in --p0.
+    let (graph, backend) = setup();
+    {
+        let mut guard = graph.lock().unwrap();
+        for obj in &mut guard.objects {
+            if obj.get("id").and_then(Json::as_u64) == Some(10) {
+                if let Some(params) = obj
+                    .pointer_mut("/info/params")
+                    .and_then(Json::as_object_mut)
+                {
+                    params.insert("Profile".into(), json!([{"index": 0, "name": "off"}]));
+                }
+            }
+        }
+    }
+    let snapshot = backend.read_graph().unwrap();
+    let playback = snapshot
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "sink-20")
+        .expect("confirmed index-0 sink-20");
+    assert!(playback.reference.generation.ends_with("-p0"));
+    let playback_prov = snapshot
+        .provenance_for(&playback.reference)
+        .expect("confirmed index-0 playback provenance");
+    assert_eq!(playback_prov.serial, Some(200));
+    assert!(playback_prov.profile_confirmed);
+
+    // Missing Profile only: identical serial and p0 generation, but the
+    // provenance distinguishes the unconfirmed placeholder.
+    let (graph, backend) = setup();
+    {
+        let mut guard = graph.lock().unwrap();
+        for obj in &mut guard.objects {
+            if obj.get("id").and_then(Json::as_u64) == Some(10) {
+                if let Some(params) = obj
+                    .pointer_mut("/info/params")
+                    .and_then(Json::as_object_mut)
+                {
+                    params.remove("Profile");
+                }
+            }
+        }
+    }
+    let snapshot = backend.read_graph().unwrap();
+    let playback = snapshot
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "sink-20")
+        .expect("placeholder sink-20");
+    assert!(playback.reference.generation.ends_with("-p0"));
+    let playback_prov = snapshot
+        .provenance_for(&playback.reference)
+        .expect("placeholder playback provenance");
+    assert_eq!(playback_prov.serial, Some(200));
+    assert!(!playback_prov.profile_confirmed);
+}
+
+#[test]
 fn system_backend_maps_pipewire_failures_to_authority_unavailable() {
     let (graph, backend) = setup();
     graph.lock().unwrap().fail_dump = Some("pipewire socket missing".into());

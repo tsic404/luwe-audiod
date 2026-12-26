@@ -41,6 +41,9 @@ pub const DEFAULT_DRIVER_INTERVAL_MS: u64 = 50;
 // Seal listeners first and wait only this long for the driver so a driver
 // blocked on authority/graph work cannot delay the C-R5 non-zero exit.
 const DRIVER_STOP_WINDOW: Duration = Duration::from_millis(200);
+// An empty or offline graph is retried at this cadence until PipeWire
+// publishes devices after `luwe-audiod.service` starts.
+const GRAPH_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 /// System supervisor disposition entry for C-R5 stop requests. The production
 /// daemon exposes one stop request channel; observing it stops the control/role
 /// servers and exits non-zero so the service supervisor terminates the whole
@@ -475,6 +478,7 @@ pub fn spawn_driver(
     let stop_thread = stop.clone();
     let wake_thread = wake.clone();
     let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+    let mut last_graph_refresh = Instant::now();
     let join = thread::spawn(move || {
         while !stop_thread.load(Ordering::SeqCst) {
             // The identity probe must run before any operation that can block
@@ -488,6 +492,12 @@ pub fn spawn_driver(
             }
             crate::adapters::ensure_bridge_cleanup_coordinator();
             crate::adapters::ensure_managed_reaper_coordinator();
+            if last_graph_refresh.elapsed() >= GRAPH_REFRESH_INTERVAL
+                && authority.graph_refresh_needed()
+            {
+                let _ = authority.refresh_backend_graph();
+                last_graph_refresh = Instant::now();
+            }
             if stop_thread.load(Ordering::SeqCst) {
                 break;
             }

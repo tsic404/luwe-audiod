@@ -164,6 +164,35 @@ unknown when PipeWire cannot report it, and a profile/hardware write is
 verified from the new graph state instead of assuming the requested value.
 The production daemon starts with `SystemBackend::new()`; deployments must
 provision the PipeWire runtime and tools for the service account.
+Because the managed PipeWire unit starts after `luwe-audiod.service`, the
+continuous driver re-reads the graph every 200 ms with each read bounded to
+200 ms. PipeWire may publish cards, profiles, ports, playback/capture/monitor
+endpoints and hardware controls in any order and at any time, so each
+snapshot is merged additively: absent objects are inserted, existing
+authority-owned objects are kept, late port/endpoint references on seen
+profiles and ports are unioned, and `revision` advances only when something
+new was added. There is no terminal readiness latch on any endpoint class.
+Snapshots also carry process-local provenance (verified `object.serial` and
+whether the active profile came from a Device `Profile` parameter) that never
+enters the wire protocol or `read`/`subscribe` output. Same-ID replacement is
+accepted only with positive evidence: an unconfirmed `p0` placeholder becoming
+a confirmed active profile on the same serial, or both sides carrying verified
+and different `object.serial` values. A generation string change alone, a
+missing class in one snapshot or a fallback `p0` never replaces or rolls back
+published objects. Authoritative removal, profile switch, replug and
+positive-evidence replacement retire the old full `(kind, id, generation)`
+references; tombstones are not cleared by TTL, capacity or snapshot omission,
+and only `set_supervisor` or `restart_service` starts a new graph source epoch
+that rejects older in-flight refreshes at commit. Replacement revokes old
+bindings, leases, pending offers, routes and media descriptors before the
+commit gate; backend close evidence runs outside the gate, and an unproven
+close is recorded `quarantined` with its reservation kept. The final merge is
+in-memory under the commit gate after rechecking epoch, admission and seal.
+Late same-generation hardware controls attach only when the snapshot's
+endpoint carries an exact matching control record, and acquire/execute verify
+the full control reference. A sealed generation or closed admission gate
+refuses the refresh, and authority-owned capture privacy state is preserved
+across merges.
 
 The fixture backend in tests uses pipe-backed media descriptors and a
 controllable clock to prove lease, offer, close and revocation ordering.

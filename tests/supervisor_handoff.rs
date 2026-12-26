@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use common::*;
-use luwe_audiod::adapters::{FixtureBackend, SharedBackend};
+use luwe_audiod::adapters::{FixtureBackend, GraphSnapshot, SharedBackend};
 use luwe_audiod::audio::AdmissionOutcome;
 use luwe_audiod::daemon::{self, DaemonConfig};
 use luwe_audiod::identity::{
@@ -22,7 +22,8 @@ use luwe_audiod::ipc;
 use luwe_audiod::model::{BindingMode, StreamCategory, StreamState};
 use luwe_audiod::protocol::{
     AcquireParams, ExecuteParams, Meta, ProtocolError, ERR_AUTHORITY_UNAVAILABLE, ERR_CONFLICT,
-    ERR_INVALID_ARGUMENT, ERR_NOT_AUTHORIZED, ERR_STALE_GENERATION, ERR_UNAUTHENTICATED,
+    ERR_INVALID_ARGUMENT, ERR_NOT_AUTHORIZED, ERR_NOT_AVAILABLE, ERR_REVOKED, ERR_STALE_GENERATION,
+    ERR_UNAUTHENTICATED,
 };
 use luwe_audiod::supervisor::{
     read_boot_id, StopReason, SupervisorClient, SupervisorConfig, SUPERVISOR_STOP_BUDGET,
@@ -828,6 +829,235 @@ fn grant_consent(
         endpoint.clone(),
         120_000_000_000,
     );
+}
+
+fn supervised_harness(
+    label: &str,
+    graph: GraphSnapshot,
+) -> (TempRoot, FixtureSupervisor, Harness, daemon::DaemonServers) {
+    let temp = TempRoot::new(label);
+    let supervisor_path = temp.path().join("supervisor.sock");
+    let control_path = temp.path().join("control.sock");
+    let role_path = temp.path().join("role.sock");
+    let fixture = FixtureSupervisor::start(&supervisor_path, Box::new(default_responder));
+    let backend = Arc::new(FixtureBackend::new(graph.clone()));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let liveness = Arc::new(TestLiveness::default());
+    let directory = StaticDirectory::new();
+    directory.insert(peer_a(), context_a());
+    let config = DaemonConfig {
+        socket_path: control_path,
+        role_socket: role_path,
+        session_directory: Arc::new(directory),
+        role_issuer: Arc::new(TrustedUidRoleIssuer::new([0])),
+        authorization: None,
+        lifecycle: Arc::new(daemon::EmptyLifecycleSource),
+        driver_interval: Duration::from_millis(10),
+        supervisor: Some(supervisor_config(&supervisor_path, GROUP)),
+    };
+    let servers = daemon::spawn_with(
+        config,
+        backend.clone() as SharedBackend,
+        clock.clone(),
+        liveness.clone(),
+    )
+    .expect("production daemon servers");
+    let harness = Harness {
+        authority: servers.authority.clone(),
+        backend,
+        clock,
+        liveness,
+        graph,
+        trusted_role_uids: std::collections::BTreeSet::new(),
+    };
+    assert!(
+        harness.authority.admission_open(),
+        "the supervised daemon must open admission before refreshing the graph"
+    );
+    (temp, fixture, harness, servers)
+}
+
+fn set_card_provenance(
+    graph: &mut GraphSnapshot,
+    card_id: &str,
+    card_serial: u64,
+    endpoint_serial: u64,
+    profile_confirmed: bool,
+) {
+    let mut refs = Vec::new();
+    if let Some(card) = graph.cards.iter().find(|item| item.reference.id == card_id) {
+        refs.push((card.reference.clone(), card_serial));
+    }
+    for profile in &graph.profiles {
+        if profile.card.id == card_id {
+            refs.push((profile.reference.clone(), card_serial));
+        }
+    }
+    for port in &graph.ports {
+        if port.card.id == card_id {
+            refs.push((port.reference.clone(), endpoint_serial));
+        }
+    }
+    let mut endpoint_refs = Vec::new();
+    for endpoint in &graph.playback_endpoints {
+        if endpoint.card.as_ref().map(|card| card.id.as_str()) == Some(card_id) {
+            endpoint_refs.push(endpoint.reference.clone());
+            refs.push((endpoint.reference.clone(), endpoint_serial));
+            if let Some(control) = &endpoint.control_ref {
+                if graph
+                    .hardware_controls
+                    .iter()
+                    .any(|item| item.reference == *control)
+                {
+                    refs.push((control.clone(), endpoint_serial));
+                }
+            }
+        }
+    }
+    for endpoint in &graph.capture_endpoints {
+        if endpoint.card.as_ref().map(|card| card.id.as_str()) == Some(card_id) {
+            endpoint_refs.push(endpoint.reference.clone());
+            refs.push((endpoint.reference.clone(), endpoint_serial));
+            if let Some(control) = &endpoint.control_ref {
+                if graph
+                    .hardware_controls
+                    .iter()
+                    .any(|item| item.reference == *control)
+                {
+                    refs.push((control.clone(), endpoint_serial));
+                }
+            }
+        }
+    }
+    for monitor in &graph.monitor_endpoints {
+        if endpoint_refs.contains(&monitor.playback_endpoint) {
+            refs.push((monitor.reference.clone(), endpoint_serial));
+        }
+    }
+    for (reference, serial) in refs {
+        graph.set_provenance(&reference, Some(serial), profile_confirmed);
+    }
+}
+
+fn rekey_card_graph(graph: &mut GraphSnapshot, card_id: &str, suffix: &str) {
+    let mut map: std::collections::HashMap<luwe_audiod::protocol::Ref, luwe_audiod::protocol::Ref> =
+        std::collections::HashMap::new();
+    let next = |reference: &luwe_audiod::protocol::Ref| {
+        luwe_audiod::protocol::Ref::new(
+            &reference.kind,
+            &reference.id,
+            &format!("{}-{suffix}", reference.generation),
+        )
+    };
+    for card in &graph.cards {
+        if card.reference.id == card_id {
+            map.insert(card.reference.clone(), next(&card.reference));
+        }
+    }
+    for profile in &graph.profiles {
+        if profile.card.id == card_id {
+            map.insert(profile.reference.clone(), next(&profile.reference));
+        }
+    }
+    for port in &graph.ports {
+        if port.card.id == card_id {
+            map.insert(port.reference.clone(), next(&port.reference));
+        }
+    }
+    let mut playback_refs = Vec::new();
+    for endpoint in &graph.playback_endpoints {
+        if endpoint.card.as_ref().map(|card| card.id.as_str()) == Some(card_id) {
+            playback_refs.push(endpoint.reference.clone());
+            map.insert(endpoint.reference.clone(), next(&endpoint.reference));
+            if let Some(control) = &endpoint.control_ref {
+                map.entry(control.clone()).or_insert_with(|| next(control));
+            }
+        }
+    }
+    for endpoint in &graph.capture_endpoints {
+        if endpoint.card.as_ref().map(|card| card.id.as_str()) == Some(card_id) {
+            map.insert(endpoint.reference.clone(), next(&endpoint.reference));
+            if let Some(control) = &endpoint.control_ref {
+                map.entry(control.clone()).or_insert_with(|| next(control));
+            }
+        }
+    }
+    for monitor in &graph.monitor_endpoints {
+        if playback_refs.contains(&monitor.playback_endpoint) {
+            map.insert(monitor.reference.clone(), next(&monitor.reference));
+        }
+    }
+    let remap = |reference: &luwe_audiod::protocol::Ref| {
+        map.get(reference)
+            .cloned()
+            .unwrap_or_else(|| reference.clone())
+    };
+    for card in &mut graph.cards {
+        if let Some(new_ref) = map.get(&card.reference).cloned() {
+            card.hardware_generation = new_ref.generation.clone();
+            card.reference = new_ref;
+        }
+        if let Some(active) = &mut card.active_profile {
+            *active = remap(active);
+        }
+    }
+    for profile in &mut graph.profiles {
+        profile.reference = remap(&profile.reference);
+        profile.card = remap(&profile.card);
+        for port in &mut profile.ports {
+            *port = remap(port);
+        }
+        for endpoint in &mut profile.endpoints {
+            *endpoint = remap(endpoint);
+        }
+    }
+    for port in &mut graph.ports {
+        port.reference = remap(&port.reference);
+        port.card = remap(&port.card);
+        for profile in &mut port.profiles {
+            *profile = remap(profile);
+        }
+    }
+    for endpoint in &mut graph.playback_endpoints {
+        endpoint.reference = remap(&endpoint.reference);
+        if let Some(card) = &mut endpoint.card {
+            *card = remap(card);
+        }
+        if let Some(profile) = &mut endpoint.profile {
+            *profile = remap(profile);
+        }
+        if let Some(port) = &mut endpoint.port {
+            *port = remap(port);
+        }
+        if let Some(control) = &mut endpoint.control_ref {
+            *control = remap(control);
+        }
+    }
+    for endpoint in &mut graph.capture_endpoints {
+        endpoint.reference = remap(&endpoint.reference);
+        if let Some(card) = &mut endpoint.card {
+            *card = remap(card);
+        }
+        if let Some(profile) = &mut endpoint.profile {
+            *profile = remap(profile);
+        }
+        if let Some(port) = &mut endpoint.port {
+            *port = remap(port);
+        }
+        if let Some(control) = &mut endpoint.control_ref {
+            *control = remap(control);
+        }
+    }
+    for monitor in &mut graph.monitor_endpoints {
+        monitor.reference = remap(&monitor.reference);
+        monitor.playback_endpoint = remap(&monitor.playback_endpoint);
+    }
+    for control in &mut graph.hardware_controls {
+        control.reference = remap(&control.reference);
+    }
+    for (old_ref, new_ref) in map {
+        graph.rekey_provenance(&old_ref, &new_ref);
+    }
 }
 
 #[test]
@@ -2791,6 +3021,1646 @@ fn observe_production_stop(
         });
         Some(accepted_stop(request))
     })
+}
+
+#[test]
+fn supervised_driver_refreshes_graph_published_after_startup() {
+    let temp = TempRoot::new("sup-late-graph");
+    let supervisor_path = temp.path().join("supervisor.sock");
+    let control_path = temp.path().join("control.sock");
+    let role_path = temp.path().join("role.sock");
+    let _fixture = FixtureSupervisor::start(&supervisor_path, Box::new(default_responder));
+
+    let graph = fixture_graph();
+    let backend = Arc::new(FixtureBackend::new(GraphSnapshot::empty()));
+    backend.set_read_graph_failure(Some("pipewire runtime socket is not published yet"));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let liveness = Arc::new(TestLiveness::default());
+    let directory = StaticDirectory::new();
+    directory.insert(peer_a(), context_a());
+    let config = DaemonConfig {
+        socket_path: control_path,
+        role_socket: role_path,
+        session_directory: Arc::new(directory),
+        role_issuer: Arc::new(ClosedRoleIssuer),
+        authorization: None,
+        lifecycle: Arc::new(daemon::EmptyLifecycleSource),
+        driver_interval: Duration::from_millis(10),
+        supervisor: Some(supervisor_config(&supervisor_path, GROUP)),
+    };
+    let servers = daemon::spawn_with(
+        config,
+        backend.clone() as SharedBackend,
+        clock.clone(),
+        liveness.clone(),
+    )
+    .expect("production daemon servers");
+    let authority = servers.authority.clone();
+    assert!(
+        authority.admission_open(),
+        "the supervised daemon must open admission before refreshing the graph"
+    );
+    let conn = authority.register_connection(peer_a(), Some(context_a()));
+    let initial = authority
+        .read(conn, None)
+        .expect("read before PipeWire publishes the graph");
+    assert!(
+        initial.cards.is_empty()
+            && initial.playback_endpoints.is_empty()
+            && initial.capture_endpoints.is_empty(),
+        "startup before PipeWire must begin with an empty graph: {initial:?}"
+    );
+
+    let card = graph
+        .cards
+        .iter()
+        .find(|item| item.reference.id == "card-a")
+        .expect("fixture card-a")
+        .reference
+        .clone();
+    let play = graph
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "play-a1")
+        .expect("fixture play-a1")
+        .reference
+        .clone();
+    let capture = graph
+        .capture_endpoints
+        .iter()
+        .find(|item| item.reference.id == "cap-a1")
+        .expect("fixture cap-a1")
+        .reference
+        .clone();
+    let seat = context_a().seat.expect("fixture seat");
+    for (resource, mode) in [
+        (&card, BindingMode::ExclusiveCard),
+        (&play, BindingMode::StreamRoute),
+        (&capture, BindingMode::StreamRoute),
+    ] {
+        let error = authority
+            .install_binding(seat.clone(), resource.clone(), mode)
+            .expect_err("binding before graph publication must be unavailable");
+        assert_eq!(
+            error.code, ERR_NOT_AVAILABLE,
+            "unexpected binding error before graph publication: {error:?}"
+        );
+    }
+
+    // The managed PipeWire unit starts after audiod and publishes the graph
+    // later; the driver must re-read it and make the objects bindable.
+    let published_at = Instant::now();
+    backend.set_read_graph_failure(None);
+    backend.set_graph(graph.clone());
+    let wait_deadline = published_at + Duration::from_secs(2);
+    let mut play_binding = None;
+    let mut last_error = None;
+    while Instant::now() < wait_deadline {
+        match authority.install_binding(seat.clone(), play.clone(), BindingMode::StreamRoute) {
+            Ok(binding) => {
+                play_binding = Some(binding);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let Some(play_binding) = play_binding else {
+        let elapsed = published_at.elapsed();
+        let (playback, capture, monitor) = authority.endpoints();
+        panic!(
+            "driver did not refresh the graph published after startup: install_binding(play-a1) stayed unavailable for {elapsed:?} (last error: {last_error:?}; cards={} playback={} capture={} monitor={})",
+            authority.cards().len(),
+            playback.len(),
+            capture.len(),
+            monitor.len()
+        );
+    };
+    let refresh_latency = published_at.elapsed();
+    assert!(
+        refresh_latency < Duration::from_secs(1),
+        "late graph refresh must complete promptly, took {refresh_latency:?}"
+    );
+    let card_binding = authority
+        .install_binding(seat.clone(), card.clone(), BindingMode::ExclusiveCard)
+        .expect("card binding after graph publication");
+    let capture_binding = authority
+        .install_binding(seat.clone(), capture.clone(), BindingMode::StreamRoute)
+        .expect("capture binding after graph publication");
+    assert_eq!(card_binding.resource, card);
+    assert_eq!(play_binding.resource, play);
+    assert_eq!(capture_binding.resource, capture);
+
+    let readback = authority
+        .read(conn, None)
+        .expect("read after the driver loads the late graph");
+    assert!(
+        readback.cards.contains_key("card-a"),
+        "readback must expose the card published after startup: {readback:?}"
+    );
+    assert!(
+        readback.playback_endpoints.contains_key("play-a1"),
+        "readback must expose the playback endpoint published after startup: {readback:?}"
+    );
+    assert!(
+        readback.capture_endpoints.contains_key("cap-a1"),
+        "readback must expose the capture endpoint published after startup: {readback:?}"
+    );
+    assert!(
+        readback.revision > initial.revision,
+        "loading the first non-empty graph must bump the read revision: initial={} loaded={}",
+        initial.revision,
+        readback.revision
+    );
+    let _ = servers.stop();
+}
+
+#[test]
+fn supervised_driver_retries_card_only_graph_until_endpoints_publish() {
+    let temp = TempRoot::new("sup-partial-graph");
+    let supervisor_path = temp.path().join("supervisor.sock");
+    let control_path = temp.path().join("control.sock");
+    let role_path = temp.path().join("role.sock");
+    let _fixture = FixtureSupervisor::start(&supervisor_path, Box::new(default_responder));
+
+    let graph = fixture_graph();
+    // PipeWire publishes the card, profiles and ports before the sink/source
+    // nodes that back playback, capture and monitor endpoints.
+    let mut card_only = graph.clone();
+    card_only.ports.clear();
+    card_only.playback_endpoints.clear();
+    card_only.capture_endpoints.clear();
+    card_only.monitor_endpoints.clear();
+    card_only.hardware_controls.clear();
+    let backend = Arc::new(FixtureBackend::new(card_only));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let liveness = Arc::new(TestLiveness::default());
+    let directory = StaticDirectory::new();
+    directory.insert(peer_a(), context_a());
+    let config = DaemonConfig {
+        socket_path: control_path,
+        role_socket: role_path,
+        session_directory: Arc::new(directory),
+        role_issuer: Arc::new(ClosedRoleIssuer),
+        authorization: None,
+        lifecycle: Arc::new(daemon::EmptyLifecycleSource),
+        driver_interval: Duration::from_millis(10),
+        supervisor: Some(supervisor_config(&supervisor_path, GROUP)),
+    };
+    let servers = daemon::spawn_with(
+        config,
+        backend.clone() as SharedBackend,
+        clock.clone(),
+        liveness.clone(),
+    )
+    .expect("production daemon servers");
+    let authority = servers.authority.clone();
+    assert!(
+        authority.admission_open(),
+        "the supervised daemon must open admission before refreshing the graph"
+    );
+
+    // The startup read plus at least two driver refreshes must observe the
+    // card/profile-only snapshot and keep retrying instead of treating it as
+    // the final graph.
+    wait_until(
+        "the driver to re-read the card/profile-only graph",
+        Duration::from_secs(2),
+        || backend.read_graph_calls() >= 3,
+    );
+    let conn = authority.register_connection(peer_a(), Some(context_a()));
+    let partial_read = authority
+        .read(conn, None)
+        .expect("read while only card/profile are published");
+    assert!(
+        partial_read.playback_endpoints.is_empty() && partial_read.capture_endpoints.is_empty(),
+        "a card/profile-only snapshot must not expose endpoints: {partial_read:?}"
+    );
+    let card = graph
+        .cards
+        .iter()
+        .find(|item| item.reference.id == "card-a")
+        .expect("fixture card-a")
+        .reference
+        .clone();
+    let play = graph
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "play-a1")
+        .expect("fixture play-a1")
+        .reference
+        .clone();
+    let capture = graph
+        .capture_endpoints
+        .iter()
+        .find(|item| item.reference.id == "cap-a1")
+        .expect("fixture cap-a1")
+        .reference
+        .clone();
+    let seat = context_a().seat.expect("fixture seat");
+    let error = authority
+        .install_binding(seat.clone(), play.clone(), BindingMode::StreamRoute)
+        .expect_err("playback binding must stay unavailable before endpoints publish");
+    assert_eq!(error.code, ERR_NOT_AVAILABLE);
+
+    // PipeWire later publishes the sink/source nodes; the driver must merge
+    // the missing endpoints into the partial snapshot.
+    let published_at = Instant::now();
+    backend.set_graph(graph.clone());
+    let wait_deadline = published_at + Duration::from_secs(2);
+    let mut play_binding = None;
+    let mut last_error = None;
+    while Instant::now() < wait_deadline {
+        match authority.install_binding(seat.clone(), play.clone(), BindingMode::StreamRoute) {
+            Ok(binding) => {
+                play_binding = Some(binding);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let Some(play_binding) = play_binding else {
+        let elapsed = published_at.elapsed();
+        let (playback, capture, monitor) = authority.endpoints();
+        panic!(
+            "driver did not load endpoints published after a card/profile-only snapshot: install_binding(play-a1) stayed unavailable for {elapsed:?} (last error: {last_error:?}; cards={} playback={} capture={} monitor={})",
+            authority.cards().len(),
+            playback.len(),
+            capture.len(),
+            monitor.len()
+        );
+    };
+    let refresh_latency = published_at.elapsed();
+    assert!(
+        refresh_latency < Duration::from_secs(1),
+        "endpoint refresh must complete promptly, took {refresh_latency:?}"
+    );
+    let card_binding = authority
+        .install_binding(seat.clone(), card.clone(), BindingMode::ExclusiveCard)
+        .expect("card binding after endpoints publish");
+    let capture_binding = authority
+        .install_binding(seat.clone(), capture.clone(), BindingMode::StreamRoute)
+        .expect("capture binding after endpoints publish");
+    assert_eq!(card_binding.resource, card);
+    assert_eq!(play_binding.resource, play);
+    assert_eq!(capture_binding.resource, capture);
+
+    let readback = authority
+        .read(conn, None)
+        .expect("read after the driver merges the missing endpoints");
+    assert!(
+        readback.cards.contains_key("card-a"),
+        "readback must expose the card after endpoints publish: {readback:?}"
+    );
+    assert!(
+        readback.playback_endpoints.contains_key("play-a1"),
+        "readback must expose the playback endpoint published after the card: {readback:?}"
+    );
+    assert!(
+        readback.capture_endpoints.contains_key("cap-a1"),
+        "readback must expose the capture endpoint published after the card: {readback:?}"
+    );
+    assert!(
+        readback.revision > partial_read.revision,
+        "merging the missing endpoints must bump the read revision: partial={} loaded={}",
+        partial_read.revision,
+        readback.revision
+    );
+    let _ = servers.stop();
+}
+
+#[test]
+fn supervised_driver_discovers_capture_endpoint_published_after_playback_only_snapshot() {
+    let temp = TempRoot::new("sup-playback-first");
+    let supervisor_path = temp.path().join("supervisor.sock");
+    let control_path = temp.path().join("control.sock");
+    let role_path = temp.path().join("role.sock");
+    let _fixture = FixtureSupervisor::start(&supervisor_path, Box::new(default_responder));
+
+    let graph = fixture_graph();
+    // PipeWire can publish the sink backing playback before the source backing
+    // capture, so the first snapshot carries only playback endpoints.
+    let mut playback_only = graph.clone();
+    playback_only.capture_endpoints.clear();
+    playback_only.monitor_endpoints.clear();
+    let backend = Arc::new(FixtureBackend::new(playback_only));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let liveness = Arc::new(TestLiveness::default());
+    let directory = StaticDirectory::new();
+    directory.insert(peer_a(), context_a());
+    let config = DaemonConfig {
+        socket_path: control_path,
+        role_socket: role_path,
+        session_directory: Arc::new(directory),
+        role_issuer: Arc::new(ClosedRoleIssuer),
+        authorization: None,
+        lifecycle: Arc::new(daemon::EmptyLifecycleSource),
+        driver_interval: Duration::from_millis(10),
+        supervisor: Some(supervisor_config(&supervisor_path, GROUP)),
+    };
+    let servers = daemon::spawn_with(
+        config,
+        backend.clone() as SharedBackend,
+        clock.clone(),
+        liveness.clone(),
+    )
+    .expect("production daemon servers");
+    let authority = servers.authority.clone();
+    assert!(
+        authority.admission_open(),
+        "the supervised daemon must open admission before merging graphs"
+    );
+    let conn = authority.register_connection(peer_a(), Some(context_a()));
+    let seat = context_a().seat.expect("fixture seat");
+    let card = graph
+        .cards
+        .iter()
+        .find(|item| item.reference.id == "card-a")
+        .expect("fixture card-a")
+        .reference
+        .clone();
+    let play = graph
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "play-a1")
+        .expect("fixture play-a1")
+        .reference
+        .clone();
+    let capture = graph
+        .capture_endpoints
+        .iter()
+        .find(|item| item.reference.id == "cap-a1")
+        .expect("fixture cap-a1")
+        .reference
+        .clone();
+    let monitor = graph
+        .monitor_endpoints
+        .iter()
+        .find(|item| item.reference.id == "mon-a1")
+        .expect("fixture mon-a1")
+        .reference
+        .clone();
+
+    wait_until(
+        "driver to merge the playback-only snapshot",
+        Duration::from_secs(2),
+        || {
+            let (playback, capture, monitor) = authority.endpoints();
+            playback.iter().any(|item| item.reference.id == "play-a1")
+                && capture.is_empty()
+                && monitor.is_empty()
+        },
+    );
+    let _card_binding = authority
+        .install_binding(seat.clone(), card.clone(), BindingMode::ExclusiveCard)
+        .expect("card binding from the playback-only snapshot");
+    let play_binding = authority
+        .install_binding(seat.clone(), play.clone(), BindingMode::StreamRoute)
+        .expect("playback binding from the playback-only snapshot");
+    let partial_read = authority
+        .read(conn, None)
+        .expect("read during playback-only publication");
+    assert!(
+        partial_read.playback_endpoints.contains_key("play-a1")
+            && partial_read.capture_endpoints.is_empty()
+            && partial_read.monitor_endpoints.is_empty(),
+        "a playback-only snapshot must expose playback and withhold capture/monitor endpoints: {partial_read:?}"
+    );
+    let error = authority
+        .install_binding(seat.clone(), capture.clone(), BindingMode::StreamRoute)
+        .expect_err("capture binding must stay unavailable until capture endpoints publish");
+    assert_eq!(error.code, ERR_NOT_AVAILABLE);
+
+    // The capture source is published later; the driver must keep discovering
+    // objects instead of treating the playback-only snapshot as ready.
+    let mut playback_and_capture = graph.clone();
+    playback_and_capture.monitor_endpoints.clear();
+    let published_at = Instant::now();
+    backend.set_graph(playback_and_capture);
+    let mut capture_binding = None;
+    let mut last_error = None;
+    let wait_deadline = published_at + Duration::from_secs(2);
+    while Instant::now() < wait_deadline {
+        match authority.install_binding(seat.clone(), capture.clone(), BindingMode::StreamRoute) {
+            Ok(binding) => {
+                capture_binding = Some(binding);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let Some(capture_binding) = capture_binding else {
+        let elapsed = published_at.elapsed();
+        let (playback, capture_count, monitor) = authority.endpoints();
+        panic!(
+            "driver did not discover the capture endpoint published after a playback-only snapshot: install_binding(cap-a1) stayed unavailable for {elapsed:?} (last error: {last_error:?}; playback={} capture={} monitor={})",
+            playback.len(),
+            capture_count.len(),
+            monitor.len()
+        );
+    };
+    assert_eq!(capture_binding.resource, capture);
+    assert!(
+        published_at.elapsed() < Duration::from_secs(1),
+        "late capture endpoint discovery must complete promptly"
+    );
+
+    assert_eq!(play_binding.resource, play);
+    let monitor_error = authority
+        .install_binding(seat.clone(), monitor.clone(), BindingMode::StreamRoute)
+        .expect_err("monitor binding must stay unavailable until monitor endpoints publish");
+    assert_eq!(monitor_error.code, ERR_NOT_AVAILABLE);
+
+    let readback = authority
+        .read(conn, None)
+        .expect("read after the late capture endpoint is merged");
+    assert!(
+        readback.cards.contains_key("card-a")
+            && readback.playback_endpoints.contains_key("play-a1"),
+        "readback must keep the playback endpoint from the first snapshot: {readback:?}"
+    );
+    assert!(
+        readback.capture_endpoints.contains_key("cap-a1"),
+        "readback must expose the capture endpoint published after playback: {readback:?}"
+    );
+    assert!(
+        readback.monitor_endpoints.is_empty(),
+        "monitor endpoints must stay absent until published: {readback:?}"
+    );
+    assert!(
+        readback.revision > partial_read.revision,
+        "merging a later published endpoint must bump the read revision: first={} later={}",
+        partial_read.revision,
+        readback.revision
+    );
+    let _ = servers.stop();
+}
+
+#[test]
+fn supervised_driver_discovers_monitor_endpoint_published_after_playback_and_capture() {
+    let temp = TempRoot::new("sup-monitor-later");
+    let supervisor_path = temp.path().join("supervisor.sock");
+    let control_path = temp.path().join("control.sock");
+    let role_path = temp.path().join("role.sock");
+    let _fixture = FixtureSupervisor::start(&supervisor_path, Box::new(default_responder));
+
+    let graph = fixture_graph();
+    let mut without_monitor = graph.clone();
+    without_monitor.monitor_endpoints.clear();
+    let backend = Arc::new(FixtureBackend::new(without_monitor));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let liveness = Arc::new(TestLiveness::default());
+    let directory = StaticDirectory::new();
+    directory.insert(peer_a(), context_a());
+    let config = DaemonConfig {
+        socket_path: control_path,
+        role_socket: role_path,
+        session_directory: Arc::new(directory),
+        role_issuer: Arc::new(ClosedRoleIssuer),
+        authorization: None,
+        lifecycle: Arc::new(daemon::EmptyLifecycleSource),
+        driver_interval: Duration::from_millis(10),
+        supervisor: Some(supervisor_config(&supervisor_path, GROUP)),
+    };
+    let servers = daemon::spawn_with(
+        config,
+        backend.clone() as SharedBackend,
+        clock.clone(),
+        liveness.clone(),
+    )
+    .expect("production daemon servers");
+    let authority = servers.authority.clone();
+    assert!(authority.admission_open());
+    let conn = authority.register_connection(peer_a(), Some(context_a()));
+    let seat = context_a().seat.expect("fixture seat");
+    let card = graph
+        .cards
+        .iter()
+        .find(|item| item.reference.id == "card-a")
+        .expect("fixture card-a")
+        .reference
+        .clone();
+    let play = graph
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "play-a1")
+        .expect("fixture play-a1")
+        .reference
+        .clone();
+    let capture = graph
+        .capture_endpoints
+        .iter()
+        .find(|item| item.reference.id == "cap-a1")
+        .expect("fixture cap-a1")
+        .reference
+        .clone();
+    let monitor = graph
+        .monitor_endpoints
+        .iter()
+        .find(|item| item.reference.id == "mon-a1")
+        .expect("fixture mon-a1")
+        .reference
+        .clone();
+
+    wait_until(
+        "driver to merge playback and capture endpoints before monitor publication",
+        Duration::from_secs(2),
+        || {
+            let (playback, capture, monitor) = authority.endpoints();
+            playback.iter().any(|item| item.reference.id == "play-a1")
+                && capture.iter().any(|item| item.reference.id == "cap-a1")
+                && monitor.is_empty()
+        },
+    );
+    let _card_binding = authority
+        .install_binding(seat.clone(), card.clone(), BindingMode::ExclusiveCard)
+        .expect("card binding before monitor publication");
+    let _play_binding = authority
+        .install_binding(seat.clone(), play.clone(), BindingMode::StreamRoute)
+        .expect("playback binding before monitor publication");
+    let _capture_binding = authority
+        .install_binding(seat.clone(), capture.clone(), BindingMode::StreamRoute)
+        .expect("capture binding before monitor publication");
+    let partial_read = authority
+        .read(conn, None)
+        .expect("read before the monitor endpoint is published");
+    assert!(
+        partial_read.playback_endpoints.contains_key("play-a1")
+            && partial_read.capture_endpoints.contains_key("cap-a1")
+            && partial_read.monitor_endpoints.is_empty(),
+        "a playback/capture snapshot must expose playback and capture and withhold monitor endpoints: {partial_read:?}"
+    );
+    let error = authority
+        .install_binding(seat.clone(), monitor.clone(), BindingMode::StreamRoute)
+        .expect_err("monitor binding must stay unavailable until monitor endpoints publish");
+    assert_eq!(error.code, ERR_NOT_AVAILABLE);
+
+    let published_at = Instant::now();
+    backend.set_graph(graph.clone());
+    let mut monitor_binding = None;
+    let mut last_error = None;
+    let wait_deadline = published_at + Duration::from_secs(2);
+    while Instant::now() < wait_deadline {
+        match authority.install_binding(seat.clone(), monitor.clone(), BindingMode::StreamRoute) {
+            Ok(binding) => {
+                monitor_binding = Some(binding);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let Some(monitor_binding) = monitor_binding else {
+        let elapsed = published_at.elapsed();
+        let (playback, capture, monitors) = authority.endpoints();
+        panic!(
+            "driver did not discover the monitor endpoint published after playback and capture: install_binding(mon-a1) stayed unavailable for {elapsed:?} (last error: {last_error:?}; playback={} capture={} monitor={})",
+            playback.len(),
+            capture.len(),
+            monitors.len()
+        );
+    };
+    assert_eq!(monitor_binding.resource, monitor);
+    assert!(
+        published_at.elapsed() < Duration::from_secs(1),
+        "late monitor endpoint discovery must complete promptly"
+    );
+
+    let readback = authority
+        .read(conn, None)
+        .expect("read after the monitor endpoint is merged");
+    assert!(
+        readback.cards.contains_key("card-a") && readback.monitor_endpoints.contains_key("mon-a1"),
+        "readback must expose the monitor endpoint published last: {readback:?}"
+    );
+    assert!(
+        readback.playback_endpoints.contains_key("play-a1")
+            && readback.capture_endpoints.contains_key("cap-a1"),
+        "readback must keep the endpoints from the first snapshot: {readback:?}"
+    );
+    assert!(
+        readback.revision > partial_read.revision,
+        "merging the monitor endpoint must bump the read revision: partial={} loaded={}",
+        partial_read.revision,
+        readback.revision
+    );
+    let _ = servers.stop();
+}
+
+#[test]
+fn supervised_driver_does_not_resurrect_card_removed_while_polling() {
+    let temp = TempRoot::new("sup-removed-card-poll");
+    let supervisor_path = temp.path().join("supervisor.sock");
+    let control_path = temp.path().join("control.sock");
+    let role_path = temp.path().join("role.sock");
+    let _fixture = FixtureSupervisor::start(&supervisor_path, Box::new(default_responder));
+
+    let graph = fixture_graph();
+    let backend = Arc::new(FixtureBackend::new(graph.clone()));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let liveness = Arc::new(TestLiveness::default());
+    let directory = StaticDirectory::new();
+    directory.insert(peer_a(), context_a());
+    let config = DaemonConfig {
+        socket_path: control_path,
+        role_socket: role_path,
+        session_directory: Arc::new(directory),
+        role_issuer: Arc::new(ClosedRoleIssuer),
+        authorization: None,
+        lifecycle: Arc::new(daemon::EmptyLifecycleSource),
+        driver_interval: Duration::from_millis(10),
+        supervisor: Some(supervisor_config(&supervisor_path, GROUP)),
+    };
+    let servers = daemon::spawn_with(
+        config,
+        backend.clone() as SharedBackend,
+        clock.clone(),
+        liveness.clone(),
+    )
+    .expect("production daemon servers");
+    let authority = servers.authority.clone();
+    assert!(authority.admission_open());
+    let seat = context_a().seat.expect("fixture seat");
+    let play = graph
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "play-a1")
+        .expect("fixture play-a1")
+        .reference
+        .clone();
+
+    wait_until(
+        "driver to load the initial graph before card removal",
+        Duration::from_secs(2),
+        || {
+            authority
+                .endpoints()
+                .0
+                .iter()
+                .any(|item| item.reference.id == "play-a1")
+        },
+    );
+    authority.remove_card("card-a");
+    let calls_after_removal = backend.read_graph_calls();
+    wait_until(
+        "driver to keep polling the backend snapshot after authoritative removal",
+        Duration::from_secs(2),
+        || backend.read_graph_calls() >= calls_after_removal + 2,
+    );
+
+    assert!(
+        authority
+            .cards()
+            .iter()
+            .all(|item| item.reference.id != "card-a"),
+        "continuous polling must not resurrect an authoritatively removed card"
+    );
+    let (playback, capture, monitor) = authority.endpoints();
+    assert!(
+        playback.iter().all(|item| item.reference.id != "play-a1")
+            && capture.iter().all(|item| item.reference.id != "cap-a1")
+            && monitor.iter().all(|item| item.reference.id != "mon-a1"),
+        "continuous polling must not resurrect endpoints of a removed card: playback={} capture={} monitor={}",
+        playback.len(),
+        capture.len(),
+        monitor.len()
+    );
+    let error = authority
+        .install_binding(seat, play, BindingMode::StreamRoute)
+        .expect_err("removed playback endpoint must stay unbindable after polling");
+    assert_eq!(error.code, ERR_NOT_AVAILABLE);
+    let _ = servers.stop();
+}
+
+#[test]
+fn supervised_driver_refuses_late_graph_after_local_seal() {
+    let temp = TempRoot::new("sup-sealed-late-graph");
+    let supervisor_path = temp.path().join("supervisor.sock");
+    let control_path = temp.path().join("control.sock");
+    let role_path = temp.path().join("role.sock");
+    let _fixture = FixtureSupervisor::start(&supervisor_path, Box::new(default_responder));
+
+    let graph = fixture_graph();
+    let backend = Arc::new(FixtureBackend::new(GraphSnapshot::empty()));
+    backend.set_read_graph_failure(Some("pipewire runtime socket is not published yet"));
+    let clock = Arc::new(ManualClock::new(1_000_000_000));
+    let liveness = Arc::new(TestLiveness::default());
+    let directory = StaticDirectory::new();
+    let config = DaemonConfig {
+        socket_path: control_path,
+        role_socket: role_path,
+        session_directory: Arc::new(directory),
+        role_issuer: Arc::new(ClosedRoleIssuer),
+        authorization: None,
+        lifecycle: Arc::new(daemon::EmptyLifecycleSource),
+        driver_interval: Duration::from_millis(10),
+        supervisor: Some(supervisor_config(&supervisor_path, GROUP)),
+    };
+    let servers = daemon::spawn_with(
+        config,
+        backend.clone() as SharedBackend,
+        clock.clone(),
+        liveness.clone(),
+    )
+    .expect("production daemon servers");
+    let authority = servers.authority.clone();
+    assert!(authority.admission_open());
+    authority.seal_local_effects("late graph must not reopen a sealed generation");
+    backend.set_read_graph_failure(None);
+    backend.set_graph(graph.clone());
+    let play = graph
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "play-a1")
+        .expect("fixture play-a1")
+        .reference
+        .clone();
+    let tick_conn = authority.register_connection(peer_b(), None);
+    liveness.kill(peer_b().process());
+    wait_until(
+        "the driver to run a tick after the local seal",
+        Duration::from_secs(2),
+        || authority.connection(tick_conn).is_none(),
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        authority.cards().is_empty(),
+        "a sealed generation must not load a late graph: {:?}",
+        authority.cards()
+    );
+    let error = authority
+        .install_binding(
+            context_a().seat.expect("fixture seat"),
+            play,
+            BindingMode::StreamRoute,
+        )
+        .expect_err("a sealed generation must not expose late graph objects");
+    assert_eq!(error.code, ERR_NOT_AVAILABLE);
+    let _ = servers.stop();
+}
+
+#[test]
+fn supervised_driver_publishes_current_endpoint_after_generation_change() {
+    // Start with both positive-evidence paths in one graph:
+    // - card-a / play-a1: confirmed profile with verified serial 100/200 that
+    //   later rotates to a new verified serial 101/205;
+    // - card-b / play-b1: unconfirmed p0 placeholder (no Device/active profile
+    //   yet) that later receives its confirmed active profile on the same
+    //   verified serial 300/400.
+    let mut initial = fixture_graph();
+    set_card_provenance(&mut initial, "card-a", 100, 200, true);
+    initial.cards.retain(|card| card.reference.id != "card-b");
+    initial
+        .profiles
+        .retain(|profile| profile.card.id != "card-b");
+    initial.ports.retain(|port| port.card.id != "card-b");
+    for endpoint in &mut initial.playback_endpoints {
+        if endpoint.reference.id == "play-b1" {
+            endpoint.card = None;
+            endpoint.profile = None;
+            endpoint.port = None;
+        }
+    }
+    for endpoint in &mut initial.capture_endpoints {
+        if endpoint.reference.id == "cap-b1" {
+            endpoint.reference.generation = "cap-b1-p0".into();
+            endpoint.card = None;
+            endpoint.profile = None;
+            endpoint.port = None;
+        }
+    }
+    let placeholder_play_b = initial
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "play-b1")
+        .expect("placeholder play-b1")
+        .reference
+        .clone();
+    let placeholder_cap_b = initial
+        .capture_endpoints
+        .iter()
+        .find(|item| item.reference.id == "cap-b1")
+        .expect("placeholder cap-b1")
+        .reference
+        .clone();
+    initial.set_provenance(&placeholder_play_b, Some(400), false);
+    initial.set_provenance(&placeholder_cap_b, Some(400), false);
+
+    let (_temp, _fixture, harness, servers) = supervised_harness("sup-gen-change", initial.clone());
+    let authority = harness.authority.clone();
+    let conn = authority.register_connection(peer_a(), Some(context_a()));
+    let seat = context_a().seat.expect("fixture seat");
+
+    let old_play_a = play_ref(&harness, "play-a1");
+    let old_card_a = card_ref(&harness, "card-a");
+    let old_play_b = play_ref(&harness, "play-b1");
+    assert_eq!(old_play_b, placeholder_play_b);
+    let old_binding_a = bind(&harness, &seat, &old_play_a, BindingMode::StreamRoute);
+    let old_binding_b = bind(&harness, &seat, &old_play_b, BindingMode::StreamRoute);
+
+    // A snapshot with only a different generation string (no serial change and
+    // no placeholder->confirmed transition) must not replace confirmed play-a1.
+    let mut unverified_string_only = initial.clone();
+    rekey_card_graph(&mut unverified_string_only, "card-a", "unverified");
+    set_card_provenance(&mut unverified_string_only, "card-a", 100, 200, true);
+    let calls_before_noise = harness.backend.read_graph_calls();
+    harness.backend.set_graph(unverified_string_only);
+    wait_until(
+        "driver to poll the unverified generation-string-only snapshot",
+        Duration::from_secs(2),
+        || harness.backend.read_graph_calls() >= calls_before_noise + 2,
+    );
+    assert_eq!(
+        play_ref(&harness, "play-a1"),
+        old_play_a,
+        "a generation string change without positive serial evidence must not replace play-a1"
+    );
+
+    // Publish current generations with positive evidence:
+    // - card-a / play-a1 gets new verified serial 101/205;
+    // - card-b / play-b1 transitions from unconfirmed p0 to confirmed profile-b1
+    //   on the same verified serial 300/400.
+    let mut current = fixture_graph();
+    rekey_card_graph(&mut current, "card-a", "s205");
+    set_card_provenance(&mut current, "card-a", 101, 205, true);
+    set_card_provenance(&mut current, "card-b", 300, 400, true);
+    let current_card_a = current
+        .cards
+        .iter()
+        .find(|item| item.reference.id == "card-a")
+        .expect("current card-a")
+        .reference
+        .clone();
+    let current_play_a = current
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "play-a1")
+        .expect("current play-a1")
+        .reference
+        .clone();
+    let current_mon_a = current
+        .monitor_endpoints
+        .iter()
+        .find(|item| item.reference.id == "mon-a1")
+        .expect("current mon-a1")
+        .reference
+        .clone();
+    let current_card_b = current
+        .cards
+        .iter()
+        .find(|item| item.reference.id == "card-b")
+        .expect("current card-b")
+        .reference
+        .clone();
+    let current_play_b = current
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "play-b1")
+        .expect("current play-b1")
+        .reference
+        .clone();
+    let current_profile_b = profile_ref(&current, "profile-b1");
+    let current_profile_a = profile_ref(&current, "profile-a1");
+    let current_port_b = current
+        .ports
+        .iter()
+        .find(|item| item.reference.id == "port-b-out")
+        .expect("current port-b-out")
+        .reference
+        .clone();
+    let current_port_a = current
+        .ports
+        .iter()
+        .find(|item| item.reference.id == "port-a-out")
+        .expect("current port-a-out")
+        .reference
+        .clone();
+    let current_cap_b = current
+        .capture_endpoints
+        .iter()
+        .find(|item| item.reference.id == "cap-b1")
+        .expect("current cap-b1")
+        .reference
+        .clone();
+    assert_ne!(current_play_a, old_play_a);
+    assert_eq!(current_play_b, old_play_b);
+    assert_ne!(current_cap_b, placeholder_cap_b);
+
+    let calls_before_current = harness.backend.read_graph_calls();
+    harness.backend.set_graph(current.clone());
+    wait_until(
+        "driver to poll the current snapshot twice",
+        Duration::from_secs(2),
+        || harness.backend.read_graph_calls() >= calls_before_current + 2,
+    );
+
+    let (playback, capture, monitor) = authority.endpoints();
+    let raw_play_a = playback
+        .iter()
+        .find(|item| item.reference.id == "play-a1")
+        .expect("raw play-a1");
+    assert_eq!(raw_play_a.reference, current_play_a);
+    assert_eq!(raw_play_a.card.as_ref(), Some(&current_card_a));
+    assert_eq!(raw_play_a.profile.as_ref(), Some(&current_profile_a));
+    assert_eq!(raw_play_a.port.as_ref(), Some(&current_port_a));
+    let raw_mon_a = monitor
+        .iter()
+        .find(|item| item.reference.id == "mon-a1")
+        .expect("raw mon-a1");
+    assert_eq!(raw_mon_a.reference, current_mon_a);
+    assert_eq!(raw_mon_a.playback_endpoint, current_play_a);
+    let raw_play_b = playback
+        .iter()
+        .find(|item| item.reference.id == "play-b1")
+        .expect("raw play-b1");
+    assert_eq!(raw_play_b.reference, current_play_b);
+    assert_eq!(raw_play_b.card.as_ref(), Some(&current_card_b));
+    assert_eq!(raw_play_b.profile.as_ref(), Some(&current_profile_b));
+    assert_eq!(raw_play_b.port.as_ref(), Some(&current_port_b));
+    let raw_cap_b = capture
+        .iter()
+        .find(|item| item.reference.id == "cap-b1")
+        .expect("raw cap-b1");
+    assert_eq!(raw_cap_b.reference, current_cap_b);
+    assert_eq!(raw_cap_b.card.as_ref(), Some(&current_card_b));
+    assert_eq!(raw_cap_b.profile.as_ref(), Some(&current_profile_b));
+
+    // Old references must no longer be bindable.
+    for stale in [&old_card_a, &old_play_a, &placeholder_cap_b] {
+        let mode = if stale.kind == "audio_card" {
+            BindingMode::ExclusiveCard
+        } else {
+            BindingMode::StreamRoute
+        };
+        let error = authority
+            .install_binding(seat.clone(), stale.clone(), mode)
+            .expect_err("retired old generation must not be bindable");
+        assert_eq!(
+            error.code, ERR_STALE_GENERATION,
+            "old ref {stale:?} must fail with stale_generation: {error:?}"
+        );
+    }
+
+    // Bind the current refs so the connection can read them back through the
+    // projection without rebuilding play-b1's surviving same-ref binding.
+    let _new_card_a_binding = bind(&harness, &seat, &current_card_a, BindingMode::ExclusiveCard);
+    let _new_card_b_binding = bind(&harness, &seat, &current_card_b, BindingMode::ExclusiveCard);
+    let new_binding_a = bind(&harness, &seat, &current_play_a, BindingMode::StreamRoute);
+    let _cap_b_binding = bind(&harness, &seat, &current_cap_b, BindingMode::StreamRoute);
+
+    let read = authority.read(conn, None).expect("read current graph");
+    assert_eq!(
+        read.cards.get("card-a").map(|item| &item.reference),
+        Some(&current_card_a),
+        "card-a readback must point to the current generation"
+    );
+    assert_eq!(
+        read.playback_endpoints
+            .get("play-a1")
+            .map(|item| &item.reference),
+        Some(&current_play_a),
+        "play-a1 readback must point to the current generation"
+    );
+    assert_eq!(
+        read.monitor_endpoints
+            .get("mon-a1")
+            .map(|item| (&item.reference, &item.playback_endpoint)),
+        Some((&current_mon_a, &current_play_a)),
+        "monitor association must point to the current play-a1 generation"
+    );
+    assert_eq!(
+        read.cards
+            .get("card-b")
+            .map(|item| (&item.reference, item.active_profile.as_ref())),
+        Some((&current_card_b, Some(&current_profile_b))),
+        "card-b readback must expose the confirmed active profile"
+    );
+    let published_play_b = read
+        .playback_endpoints
+        .get("play-b1")
+        .expect("published play-b1");
+    assert_eq!(published_play_b.reference, current_play_b);
+    assert_eq!(published_play_b.card.as_ref(), Some(&current_card_b));
+    assert_eq!(published_play_b.profile.as_ref(), Some(&current_profile_b));
+    assert_eq!(published_play_b.port.as_ref(), Some(&current_port_b));
+    let published_cap_b = read
+        .capture_endpoints
+        .get("cap-b1")
+        .expect("published cap-b1");
+    assert_eq!(published_cap_b.reference, current_cap_b);
+    assert_eq!(published_cap_b.card.as_ref(), Some(&current_card_b));
+    assert_eq!(published_cap_b.profile.as_ref(), Some(&current_profile_b));
+    assert!(
+        read.bindings.contains_key(&old_binding_b.id),
+        "same-ref late active profile confirmation must not rebuild the existing play-b1 binding"
+    );
+    assert!(
+        !read.bindings.contains_key(&old_binding_a.id),
+        "serial generation replacement must retire the old play-a1 binding"
+    );
+    let (_stream_a, _, _, fd_a) = active_stream(
+        &harness,
+        conn,
+        &context_a(),
+        StreamCategory::Playback,
+        &new_binding_a,
+        &current_play_a,
+    );
+    set_nonblocking(&fd_a);
+    assert_eq!(read_available(&fd_a), b"media");
+
+    let (_stream_b, _, _, fd_b) = active_stream(
+        &harness,
+        conn,
+        &context_a(),
+        StreamCategory::Playback,
+        &old_binding_b,
+        &current_play_b,
+    );
+    set_nonblocking(&fd_b);
+    assert_eq!(read_available(&fd_b), b"media");
+
+    // Feeding an incomplete/placeholder snapshot afterward must never roll back
+    // confirmed objects or associations.
+    let mut incomplete = initial.clone();
+    incomplete.cards.clear();
+    incomplete.profiles.clear();
+    incomplete.ports.clear();
+    let calls_before_incomplete = harness.backend.read_graph_calls();
+    harness.backend.set_graph(incomplete);
+    wait_until(
+        "driver to poll the later incomplete/placeholder snapshot",
+        Duration::from_secs(2),
+        || harness.backend.read_graph_calls() >= calls_before_incomplete + 2,
+    );
+    let after_incomplete = authority
+        .read(conn, None)
+        .expect("read after incomplete snapshot");
+    assert_eq!(
+        after_incomplete
+            .playback_endpoints
+            .get("play-a1")
+            .map(|item| &item.reference),
+        Some(&current_play_a),
+        "incomplete snapshot must not roll back current play-a1"
+    );
+    assert_eq!(
+        after_incomplete
+            .playback_endpoints
+            .get("play-b1")
+            .map(|item| (&item.reference, item.profile.as_ref())),
+        Some((&current_play_b, Some(&current_profile_b))),
+        "placeholder snapshot must not roll back confirmed play-b1 or its profile"
+    );
+    assert_eq!(
+        after_incomplete
+            .capture_endpoints
+            .get("cap-b1")
+            .map(|item| (&item.reference, item.profile.as_ref())),
+        Some((&current_cap_b, Some(&current_profile_b))),
+        "placeholder snapshot must not roll back confirmed cap-b1 or its profile"
+    );
+    let _ = servers.stop();
+}
+
+#[test]
+fn supervised_driver_rejects_retired_endpoint_effects() {
+    let mut initial = fixture_graph();
+    set_card_provenance(&mut initial, "card-a", 100, 200, true);
+    set_card_provenance(&mut initial, "card-b", 300, 400, true);
+
+    let (_temp, _fixture, harness, servers) =
+        supervised_harness("sup-retired-effects", initial.clone());
+    let authority = harness.authority.clone();
+    let conn = authority.register_connection(peer_a(), Some(context_a()));
+    let seat = context_a().seat.expect("fixture seat");
+    register_authored_role(&harness, "shell", &peer_a(), &context_a(), 120_000_000_000);
+
+    let old_play_a = play_ref(&harness, "play-a1");
+    let old_cap_a = capture_ref(&harness, "cap-a1");
+    let play_b = play_ref(&harness, "play-b1");
+    let old_ctrl_a = authority
+        .endpoints()
+        .0
+        .into_iter()
+        .find(|item| item.reference == old_play_a)
+        .and_then(|item| item.control_ref.clone())
+        .expect("old ctrl-a");
+
+    // Obtain old binding, old system-write lease, active playback stream, and
+    // an unconfirmed media offer before generation replacement.
+    let old_play_binding = bind(&harness, &seat, &old_play_a, BindingMode::StreamRoute);
+    let old_cap_binding = bind(&harness, &seat, &old_cap_a, BindingMode::StreamRoute);
+    grant_consent(&harness, &peer_a(), StreamCategory::Capture, &old_cap_a);
+    let (_active_play_stream, _active_route_lease, _, active_play_fd) = active_stream(
+        &harness,
+        conn,
+        &context_a(),
+        StreamCategory::Playback,
+        &old_play_binding,
+        &old_play_a,
+    );
+    set_nonblocking(&active_play_fd);
+    assert_eq!(read_available(&active_play_fd), b"media");
+
+    let pending_stream = create_stream(&harness, conn, &context_a(), StreamCategory::Playback);
+    let old_route_lease =
+        authorize_endpoint(&harness, conn, &context_a(), &old_play_a, &old_play_binding);
+    route_stream(
+        &harness,
+        conn,
+        &context_a(),
+        &pending_stream,
+        &old_play_binding,
+        &old_play_a,
+        &old_route_lease,
+        None,
+    )
+    .expect("route pending stream");
+    let pending_open = open_media(
+        &harness,
+        conn,
+        &context_a(),
+        "open_playback",
+        &pending_stream,
+        &old_play_binding,
+    )
+    .expect("open pending stream");
+    let pending_offer = pending_open["media_offer"]
+        .as_str()
+        .expect("pending media_offer")
+        .to_string();
+
+    let old_hw_intent = json!({"control_ref": old_ctrl_a, "percent": 42});
+    authority.grant_system_permit(
+        peer_a().uid,
+        peer_a().process(),
+        "set_hardware_level",
+        old_play_a.clone(),
+        old_hw_intent.clone(),
+        60_000_000_000,
+    );
+    let old_hw_lease = acquire(
+        &harness,
+        conn,
+        &context_a(),
+        "set_hardware_level",
+        &old_play_a,
+        None,
+        Some(30_000),
+        Some(old_hw_intent.clone()),
+    )
+    .expect("old hardware level lease");
+    let old_cap_lease =
+        authorize_endpoint(&harness, conn, &context_a(), &old_cap_a, &old_cap_binding);
+    let cap_stream = create_stream(&harness, conn, &context_a(), StreamCategory::Capture);
+    route_stream(
+        &harness,
+        conn,
+        &context_a(),
+        &cap_stream,
+        &old_cap_binding,
+        &old_cap_a,
+        &old_cap_lease,
+        None,
+    )
+    .expect("route capture stream");
+    let cap_open = open_media(
+        &harness,
+        conn,
+        &context_a(),
+        "open_capture",
+        &cap_stream,
+        &old_cap_binding,
+    )
+    .expect("open capture media");
+    let cap_offer = cap_open["media_offer"]
+        .as_str()
+        .expect("capture media_offer")
+        .to_string();
+    let (_, cap_fd) = take_media(&harness, conn, &cap_offer).expect("take capture fd");
+    confirm_media(&harness, conn, &cap_offer, &cap_fd, StreamCategory::Capture)
+        .expect("confirm capture media");
+    set_nonblocking(&cap_fd);
+    assert_eq!(read_available(&cap_fd), b"media");
+    assert_eq!(
+        authority.reservation_owner(StreamCategory::Capture, &old_cap_a.id),
+        Some(cap_stream.id.clone())
+    );
+
+    // Block backend close proof so replacement must quarantine rather than
+    // falsely claim `stopped`, while still sealing old media fds and leases.
+    harness.backend.set_link_close_ignored(true);
+
+    let mut replaced = fixture_graph();
+    rekey_card_graph(&mut replaced, "card-a", "s209");
+    set_card_provenance(&mut replaced, "card-a", 109, 209, true);
+    set_card_provenance(&mut replaced, "card-b", 300, 400, true);
+    let new_play_a = replaced
+        .playback_endpoints
+        .iter()
+        .find(|item| item.reference.id == "play-a1")
+        .expect("new play-a1")
+        .reference
+        .clone();
+    let calls_before_replace = harness.backend.read_graph_calls();
+    harness.backend.set_graph(replaced.clone());
+    wait_until(
+        "driver to poll the replaced card-a snapshot twice",
+        Duration::from_secs(2),
+        || harness.backend.read_graph_calls() >= calls_before_replace + 2,
+    );
+    assert_eq!(
+        play_ref(&harness, "play-a1"),
+        new_play_a,
+        "driver must publish the current card-a generation after positive serial evidence"
+    );
+    harness.backend.set_link_close_ignored(false);
+
+    // Both old live media fds must be closed, unproven capture close must be
+    // recorded as quarantined and keep its reservation, and the pending offer
+    // cannot deliver a media fd.
+    assert!(
+        wait_fd_closed(&active_play_fd, Duration::from_millis(300))
+            && wait_fd_closed(&cap_fd, Duration::from_millis(300)),
+        "generation replacement must shut down active media fds on the retired endpoint"
+    );
+    assert_eq!(
+        authority.reservation_owner(StreamCategory::Capture, &old_cap_a.id),
+        Some(cap_stream.id.clone()),
+        "an unproven close during replacement must keep the capture reservation"
+    );
+    assert!(
+        authority.revocations().iter().any(|record| {
+            record.stream.as_ref().map(|item| item.id.as_str()) == Some(cap_stream.id.as_str())
+                && record.result == "quarantined"
+        }),
+        "unproven close during replacement must be recorded as quarantined: {:?}",
+        authority.revocations()
+    );
+    let open_calls_before = harness.backend.open_stream_calls();
+    let offer_error = take_media(&harness, conn, &pending_offer)
+        .expect_err("retired endpoint replacement must invalidate pending media offers");
+    assert!(
+        matches!(
+            offer_error.code.as_str(),
+            ERR_NOT_AVAILABLE | ERR_REVOKED | ERR_STALE_GENERATION
+        ),
+        "unexpected pending offer error after replacement: {offer_error:?}"
+    );
+    assert_eq!(
+        harness.backend.open_stream_calls(),
+        open_calls_before,
+        "invalidated pending offer must not open a backend stream"
+    );
+
+    // Re-feed a stale snapshot containing the retired old card-a references
+    // and wait for the driver to poll it at least twice.
+    let calls_before_stale = harness.backend.read_graph_calls();
+    harness.backend.set_graph(initial.clone());
+    wait_until(
+        "driver to poll the stale snapshot containing retired card-a refs",
+        Duration::from_secs(2),
+        || harness.backend.read_graph_calls() >= calls_before_stale + 2,
+    );
+
+    // Old ref must not resurrect or become bindable, and old credentials must
+    // not produce any new hardware or stream effect.
+    assert_eq!(
+        play_ref(&harness, "play-a1"),
+        new_play_a,
+        "stale snapshot must not resurrect retired play-a1"
+    );
+    let bind_old_err = authority
+        .install_binding(seat.clone(), old_play_a.clone(), BindingMode::StreamRoute)
+        .expect_err("retired old play-a1 must stay unbindable");
+    assert_eq!(bind_old_err.code, ERR_STALE_GENERATION);
+
+    let hw_calls_before = harness.backend.hardware_level_calls();
+    let req_id = authority.reserve_request_id(conn).expect("request id");
+    let rev = authority.read(conn, None).expect("read").revision;
+    let hw_err = authority
+        .execute(
+            conn,
+            ExecuteParams {
+                meta: Meta {
+                    request_id: req_id,
+                    authority_generation: authority.authority_generation(),
+                    context: context_a(),
+                    expected_revision: rev,
+                },
+                target: old_play_a.clone(),
+                binding: None,
+                lease: old_hw_lease.lease,
+                capability: old_hw_lease.capability,
+                revocation_epoch: old_hw_lease.revocation_epoch,
+                action: "set_hardware_level".to_string(),
+                payload: old_hw_intent,
+            },
+        )
+        .expect_err("revoked old hardware lease must be rejected");
+    assert_eq!(
+        hw_err.code,
+        luwe_audiod::protocol::ERR_REVOKED,
+        "old hardware lease must fail as revoked: {hw_err:?}"
+    );
+    assert_eq!(
+        harness.backend.hardware_level_calls(),
+        hw_calls_before,
+        "rejected old lease must not reach the backend"
+    );
+
+    let route_stream_id = create_stream(&harness, conn, &context_a(), StreamCategory::Playback);
+    let route_err = route_stream(
+        &harness,
+        conn,
+        &context_a(),
+        &route_stream_id,
+        &old_play_binding,
+        &old_play_a,
+        &old_route_lease,
+        None,
+    )
+    .expect_err("old binding and route lease must not route a new stream");
+    assert!(
+        matches!(
+            route_err.code.as_str(),
+            ERR_NOT_AVAILABLE | ERR_STALE_GENERATION | ERR_NOT_AUTHORIZED | ERR_REVOKED
+        ),
+        "unexpected error for old binding/lease route attempt: {route_err:?}"
+    );
+
+    // Current endpoint and unrelated card-b objects must remain usable.
+    harness.backend.set_graph(replaced.clone());
+    let new_play_binding = bind(&harness, &seat, &new_play_a, BindingMode::StreamRoute);
+    let (_new_stream, _, _, new_fd) = active_stream(
+        &harness,
+        conn,
+        &context_a(),
+        StreamCategory::Playback,
+        &new_play_binding,
+        &new_play_a,
+    );
+    set_nonblocking(&new_fd);
+    assert_eq!(read_available(&new_fd), b"media");
+
+    let play_b_binding = bind(&harness, &seat, &play_b, BindingMode::StreamRoute);
+    let (_b_stream, _, _, b_fd) = active_stream(
+        &harness,
+        conn,
+        &context_a(),
+        StreamCategory::Playback,
+        &play_b_binding,
+        &play_b,
+    );
+    set_nonblocking(&b_fd);
+    assert_eq!(read_available(&b_fd), b"media");
+
+    // Authoritative removal entry point (`remove_card`) must also retire the
+    // current generation and keep unrelated card-b usable even while the
+    // backend keeps returning the removed generation.
+    authority.remove_card("card-a");
+    let calls_after_remove = harness.backend.read_graph_calls();
+    wait_until(
+        "driver to keep polling after authoritative remove_card",
+        Duration::from_secs(2),
+        || harness.backend.read_graph_calls() >= calls_after_remove + 2,
+    );
+    assert!(
+        !authority
+            .read(conn, None)
+            .expect("read after remove_card")
+            .playback_endpoints
+            .contains_key("play-a1"),
+        "authoritatively removed card-a must stay absent across subsequent polls"
+    );
+    let removed_err = authority
+        .install_binding(seat, new_play_a, BindingMode::StreamRoute)
+        .expect_err("removed play-a1 must stay unbindable");
+    assert_eq!(removed_err.code, ERR_NOT_AVAILABLE);
+    assert_eq!(
+        play_ref(&harness, "play-b1"),
+        play_b,
+        "unrelated card-b must remain published after card-a removal"
+    );
+    let _ = servers.stop();
+}
+
+#[test]
+fn supervised_driver_enables_late_hardware_control_on_published_endpoint() {
+    let full_graph = fixture_graph();
+    let mut without_control = full_graph.clone();
+    for endpoint in &mut without_control.playback_endpoints {
+        if endpoint.reference.id == "play-a1" || endpoint.reference.id == "play-a2" {
+            endpoint.control_ref = None;
+            endpoint.hardware_level = None;
+        }
+    }
+    without_control
+        .hardware_controls
+        .retain(|control| control.reference.id != "ctrl-a");
+    set_card_provenance(&mut without_control, "card-a", 100, 200, true);
+
+    let (_temp, _fixture, harness, servers) =
+        supervised_harness("sup-late-hw-control", without_control.clone());
+    let authority = harness.authority.clone();
+    let conn = authority.register_connection(peer_a(), Some(context_a()));
+    let seat = context_a().seat.expect("fixture seat");
+    register_authored_role(&harness, "shell", &peer_a(), &context_a(), 120_000_000_000);
+
+    let play_a = play_ref(&harness, "play-a1");
+    let binding_before = bind(&harness, &seat, &play_a, BindingMode::StreamRoute);
+    let read_before = authority.read(conn, None).expect("read before control");
+    let published_before = read_before
+        .playback_endpoints
+        .get("play-a1")
+        .expect("published play-a1");
+    assert_eq!(published_before.reference, play_a);
+    assert_eq!(published_before.control_ref, None);
+    assert_eq!(published_before.hardware_level, None);
+
+    let expected_control = full_graph
+        .hardware_controls
+        .iter()
+        .find(|item| item.reference.id == "ctrl-a")
+        .expect("fixture ctrl-a")
+        .reference
+        .clone();
+    let early_intent = json!({"control_ref": expected_control, "percent": 45});
+    authority.grant_system_permit(
+        peer_a().uid,
+        peer_a().process(),
+        "set_hardware_level",
+        play_a.clone(),
+        early_intent.clone(),
+        60_000_000_000,
+    );
+    let early_err = acquire(
+        &harness,
+        conn,
+        &context_a(),
+        "set_hardware_level",
+        &play_a,
+        None,
+        Some(30_000),
+        Some(early_intent.clone()),
+    )
+    .expect_err("hardware write must be rejected before control_ref publishes");
+    assert_eq!(
+        early_err.code,
+        luwe_audiod::protocol::ERR_UNSUPPORTED,
+        "missing control_ref must fail with unsupported: {early_err:?}"
+    );
+
+    // Publish the same play-a1 generation with its matching hardware control.
+    let mut with_control = full_graph.clone();
+    set_card_provenance(&mut with_control, "card-a", 100, 200, true);
+    let calls_before_control = harness.backend.read_graph_calls();
+    harness.backend.set_graph(with_control);
+    wait_until(
+        "driver to poll the late-control snapshot twice",
+        Duration::from_secs(2),
+        || harness.backend.read_graph_calls() >= calls_before_control + 2,
+    );
+
+    let read_after = authority.read(conn, None).expect("read after control");
+    let published_after = read_after
+        .playback_endpoints
+        .get("play-a1")
+        .expect("published play-a1 after late control");
+    assert_eq!(
+        published_after.reference, play_a,
+        "attaching a late control must not rebuild the endpoint generation"
+    );
+    assert_eq!(
+        published_after.control_ref.as_ref(),
+        Some(&expected_control)
+    );
+    assert_eq!(
+        published_after
+            .hardware_level
+            .map(|level| (level.percent, level.muted)),
+        Some((80, false))
+    );
+    assert!(
+        read_after.bindings.contains_key(&binding_before.id),
+        "attaching a late control must keep the existing endpoint binding intact"
+    );
+    let (_stream, _, _, stream_fd) = active_stream(
+        &harness,
+        conn,
+        &context_a(),
+        StreamCategory::Playback,
+        &binding_before,
+        &play_a,
+    );
+    set_nonblocking(&stream_fd);
+    assert_eq!(read_available(&stream_fd), b"media");
+
+    // Authorized Acquire -> Execute must write the backend hardware control and
+    // update authoritative readback.
+    let write_result = perform(
+        &harness,
+        conn,
+        &context_a(),
+        "set_hardware_level",
+        &play_a,
+        None,
+        Some(early_intent.clone()),
+        early_intent,
+    )
+    .expect("hardware write must succeed after late control attaches");
+    assert_eq!(write_result["status"], "applied");
+    assert_eq!(write_result["percent"], 45);
+    assert_eq!(harness.backend.hardware_percent("ctrl-a"), Some(45));
+    let read_written = authority
+        .read(conn, None)
+        .expect("read after hardware write");
+    assert_eq!(
+        read_written
+            .playback_endpoints
+            .get("play-a1")
+            .and_then(|item| item.hardware_level)
+            .map(|level| level.percent),
+        Some(45),
+        "readback must expose the written hardware level"
+    );
+
+    // Stale-generation and mismatched-id control Refs must both be rejected
+    // without reaching the backend.
+    let stale_control = reference("hardware_control", "ctrl-a", "ctrl-a-old");
+    let stale_intent = json!({"control_ref": stale_control, "percent": 15});
+    authority.grant_system_permit(
+        peer_a().uid,
+        peer_a().process(),
+        "set_hardware_level",
+        play_a.clone(),
+        stale_intent.clone(),
+        60_000_000_000,
+    );
+    let calls_before_rejected = harness.backend.hardware_level_calls();
+    let stale_err = acquire(
+        &harness,
+        conn,
+        &context_a(),
+        "set_hardware_level",
+        &play_a,
+        None,
+        Some(30_000),
+        Some(stale_intent),
+    )
+    .expect_err("stale control_ref generation must be rejected");
+    assert_eq!(stale_err.code, ERR_STALE_GENERATION);
+
+    let wrong_control = reference("hardware_control", "ctrl-b", "ctrl-b-1");
+    let wrong_intent = json!({"control_ref": wrong_control, "percent": 20});
+    authority.grant_system_permit(
+        peer_a().uid,
+        peer_a().process(),
+        "set_hardware_level",
+        play_a.clone(),
+        wrong_intent.clone(),
+        60_000_000_000,
+    );
+    let wrong_err = acquire(
+        &harness,
+        conn,
+        &context_a(),
+        "set_hardware_level",
+        &play_a,
+        None,
+        Some(30_000),
+        Some(wrong_intent),
+    )
+    .expect_err("mismatched control_ref must be rejected");
+    assert_eq!(wrong_err.code, ERR_NOT_AUTHORIZED);
+    assert_eq!(
+        harness.backend.hardware_level_calls(),
+        calls_before_rejected,
+        "rejected control_ref attempts must not touch the backend"
+    );
+
+    // A later snapshot omitting control_ref must not erase the attached control.
+    let calls_before_omit = harness.backend.read_graph_calls();
+    harness.backend.set_graph(without_control);
+    wait_until(
+        "driver to poll a later snapshot omitting control_ref",
+        Duration::from_secs(2),
+        || harness.backend.read_graph_calls() >= calls_before_omit + 2,
+    );
+    assert_eq!(
+        authority
+            .read(conn, None)
+            .expect("read after omit")
+            .playback_endpoints
+            .get("play-a1")
+            .and_then(|item| item.control_ref.clone()),
+        Some(expected_control),
+        "a later snapshot omitting control_ref must not roll back the attached control"
+    );
+    let _ = servers.stop();
 }
 
 #[test]
