@@ -1,0 +1,34 @@
+# Arch Linux package for luwe-audiod (ADR-005 option D, testing-AUR style).
+# This VCS package builds the latest `main` commit and does not pin a hash;
+# record the installed commit as evidence. ADR-005 version locks (ALA snapshot
+# date and exact pkgver-pkgrel) apply to the distribution baseline core system
+# dependencies, not to LUWE's own packages.
+pkgname=luwe-audiod
+pkgver=0.1.0
+pkgver() {
+  cd "$srcdir/${pkgname}"
+  awk '/^version[[:space:]]*=/ { gsub(/["]/, "", $3); print $3; exit }' Cargo.toml
+}
+pkgrel=1
+pkgdesc="System audio authority, routing policy and revocable media leases for LUWE"
+arch=('x86_64' 'aarch64')
+url="https://github.com/tsic404/luwe-audiod"
+license=('custom:pending')  # no license has been declared by the rights holder
+depends=('glibc')
+makedepends=('git' 'cargo' 'rust')
+optdepends=('pipewire: system graph readback backend')
+source=("git+https://github.com/tsic404/luwe-audiod.git#branch=main")
+sha256sums=('SKIP')
+
+build() {
+  cd "$srcdir/${pkgname}"
+  cargo build --release --locked
+}
+
+package() {
+  cd "$srcdir/${pkgname}"
+  install -Dm755 target/release/luwe-audiod \
+    "$pkgdir/usr/bin/luwe-audiod"
+  install -Dm644 packaging/systemd/luwe-audiod.service \
+    "$pkgdir/usr/lib/systemd/system/luwe-audiod.service"
+}

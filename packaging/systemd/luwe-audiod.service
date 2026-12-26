@@ -1,0 +1,32 @@
+[Unit]
+Description=LUWE system audio authority
+Documentation=https://github.com/tsic404/luwe-audiod
+StartLimitIntervalSec=120
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=luwe-audiod
+Group=luwe-audiod
+ExecStart=/usr/bin/luwe-audiod
+RuntimeDirectory=luwe-audiod
+RuntimeDirectoryMode=0755
+Environment=LUWE_AUDIOD_SOCKET=/run/luwe-audiod/control.sock
+Environment=LUWE_AUDIOD_ROLE_SOCKET=/run/luwe-audiod/role.sock
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/run/luwe-audiod
+# M-5 style supervisor restart with exponential backoff 1,2,4,8,16 s.
+# C-R5: a supervisor stop disposition exits non-zero; Restart=on-failure then
+# terminates the whole failure group (including lingering pw-cat instances)
+# via KillMode=control-group before starting a fresh graph.
+Restart=on-failure
+RestartSec=1s
+RestartSteps=4
+RestartMaxDelaySec=16s
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
