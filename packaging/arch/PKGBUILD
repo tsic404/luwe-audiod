@@ -29,6 +29,16 @@ package() {
   cd "$srcdir/${pkgname}"
   install -Dm755 target/release/luwe-audiod \
     "$pkgdir/usr/bin/luwe-audiod"
+  install -Dm755 target/release/luwe-audio-graph-observer \
+    "$pkgdir/usr/bin/luwe-audio-graph-observer"
+  install -Dm755 target/release/luwe-audio-device-policy \
+    "$pkgdir/usr/bin/luwe-audio-device-policy"
   install -Dm644 packaging/systemd/luwe-audiod.service \
     "$pkgdir/usr/lib/systemd/system/luwe-audiod.service"
+  install -Dm644 packaging/systemd/luwe-audio-graph-observer.service \
+    "$pkgdir/usr/lib/systemd/system/luwe-audio-graph-observer.service"
+  install -Dm644 packaging/systemd/luwe-audio-pipewire.service.d/20-luwe-graph-observer.conf \
+    "$pkgdir/usr/lib/systemd/system/luwe-audio-pipewire.service.d/20-luwe-graph-observer.conf"
+  install -Dm644 packaging/examples/audio-graph-producer.json \
+    "$pkgdir/usr/share/luwe/audio-graph/producer.json.example"
 }

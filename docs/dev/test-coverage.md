@@ -88,3 +88,5 @@ implementation or test exists.
   `Restart=on-failure`/`KillMode=control-group` settings, but a
   real systemd-managed daemon was not run. Those remain QA/deployment
   evidence.
+
+| C-R4-P-M-B managed graph binding production wiring | `tests/graph_bindings.rs`, `tests/graph_observer.rs`, `tests/graph_change_wiring.rs`, `src/adapters.rs::managed_route_change_tests` | `partial` (production wiring): real host character devices and kernel identities, real protected files and owner/mode/ancestor/symlink checks, real exclusive/shared `flock` co-ordering, real `SOCK_SEQPACKET` backend channel and change gate, and production `SystemBackend` set_profile/set_session_default/switch_route invoking the managed change entry. The graph probe JSON, `/proc` open proof and systemd unit instances are injected at the boundary; live PipeWire/ALSA, a real registrar process and systemd deployment remain unverified. |

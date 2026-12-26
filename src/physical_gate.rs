@@ -272,7 +272,7 @@ pub fn exact_object<'a>(
     Ok(object)
 }
 
-fn exact_object_with_optional<'a>(
+pub(crate) fn exact_object_with_optional<'a>(
     value: &'a Json,
     required_keys: &[&str],
     optional_keys: &[&str],
@@ -293,7 +293,7 @@ fn exact_object_with_optional<'a>(
     Ok(object)
 }
 
-fn required<'a>(
+pub(crate) fn required<'a>(
     object: &'a Map<String, Json>,
     key: &str,
     label: &str,
@@ -303,25 +303,37 @@ fn required<'a>(
         .ok_or_else(|| GateError::invalid(format!("{label}.{key} is required")))
 }
 
-fn required_str(object: &Map<String, Json>, key: &str, label: &str) -> Result<String, GateError> {
+pub(crate) fn required_str(
+    object: &Map<String, Json>,
+    key: &str,
+    label: &str,
+) -> Result<String, GateError> {
     required(object, key, label)?
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| GateError::invalid(format!("{label}.{key} must be a string")))
 }
 
-fn required_hex(object: &Map<String, Json>, key: &str, label: &str) -> Result<String, GateError> {
+pub(crate) fn required_hex(
+    object: &Map<String, Json>,
+    key: &str,
+    label: &str,
+) -> Result<String, GateError> {
     let value = required_str(object, key, label)?;
     ensure_hex32(&value, &format!("{label}.{key}"))
 }
 
-fn required_u64(object: &Map<String, Json>, key: &str, label: &str) -> Result<u64, GateError> {
+pub(crate) fn required_u64(
+    object: &Map<String, Json>,
+    key: &str,
+    label: &str,
+) -> Result<u64, GateError> {
     required(object, key, label)?
         .as_u64()
         .ok_or_else(|| GateError::invalid(format!("{label}.{key} must be an unsigned integer")))
 }
 
-fn required_array<'a>(
+pub(crate) fn required_array<'a>(
     object: &'a Map<String, Json>,
     key: &str,
     label: &str,
@@ -331,7 +343,7 @@ fn required_array<'a>(
         .ok_or_else(|| GateError::invalid(format!("{label}.{key} must be an array")))
 }
 
-fn required_nullable_str(
+pub(crate) fn required_nullable_str(
     object: &Map<String, Json>,
     key: &str,
     label: &str,
@@ -5093,7 +5105,7 @@ fn static_error_code(code: &str) -> &'static str {
     }
 }
 
-fn socket_int(
+pub(crate) fn socket_int(
     fd: RawFd,
     level: libc::c_int,
     name: libc::c_int,
@@ -5118,7 +5130,11 @@ fn socket_int(
     Ok(())
 }
 
-fn poll_fd(fd: RawFd, events: libc::c_short, timeout: Duration) -> Result<bool, GateError> {
+pub(crate) fn poll_fd(
+    fd: RawFd,
+    events: libc::c_short,
+    timeout: Duration,
+) -> Result<bool, GateError> {
     let millis = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
     let mut descriptor = libc::pollfd {
         fd,
@@ -5145,7 +5161,7 @@ fn poll_fd(fd: RawFd, events: libc::c_short, timeout: Duration) -> Result<bool, 
     }
 }
 
-fn connect_seqpacket(
+pub(crate) fn connect_seqpacket(
     path: &Path,
     expected_uid: u32,
     expected_pid: Option<u32>,
@@ -5278,7 +5294,7 @@ fn connect_seqpacket(
     ))
 }
 
-fn send_seqpacket(fd: RawFd, payload: &[u8]) -> Result<(), GateError> {
+pub(crate) fn send_seqpacket(fd: RawFd, payload: &[u8]) -> Result<(), GateError> {
     loop {
         // SAFETY: payload is valid for its length and fd is an open socket.
         let sent = unsafe {
@@ -5309,7 +5325,7 @@ fn send_seqpacket(fd: RawFd, payload: &[u8]) -> Result<(), GateError> {
     }
 }
 
-fn recv_seqpacket(
+pub(crate) fn recv_seqpacket(
     fd: RawFd,
     timeout: Duration,
 ) -> Result<Option<(Vec<u8>, crate::ipc::MessageCredentials)>, GateError> {
@@ -5409,7 +5425,7 @@ fn recv_seqpacket(
     }
 }
 
-fn verify_message_credentials(
+pub(crate) fn verify_message_credentials(
     peer: &crate::identity::PeerIdentity,
     credentials: &crate::ipc::MessageCredentials,
 ) -> Result<(), GateError> {
