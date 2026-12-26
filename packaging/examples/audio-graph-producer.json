@@ -1,0 +1,32 @@
+{
+  "producer": {
+    "unit": "luwe-audio-graph-observer.service",
+    "uid": 902
+  },
+  "pipewire": {
+    "unit": "luwe-audio-pipewire.service",
+    "uid": 902
+  },
+  "audiod": {
+    "unit": "luwe-audiod.service",
+    "uid": 902
+  },
+  "registrar": {
+    "unit": "luwe-audio-graph-registrar.service",
+    "uid": 904
+  },
+  "backend_socket": {
+    "path": "/run/luwe/audio-graph-backend/backend.sock",
+    "group": "luwe-audiod"
+  },
+  "change_gate": {
+    "path": "/run/luwe/audio-graph-producer/change.sock",
+    "group": "luwe-audiod"
+  },
+  "pipewire_runtime_dir": "/run/luwe-audio",
+  "graph_probe_command": "/usr/bin/pw-dump",
+  "graph_probe_timeout_ms": 2000,
+  "device_grants_path": "/etc/luwe/audio-device-grants.json",
+  "graph_bindings_path": "/run/luwe/audio-graph/bindings.json",
+  "backend_authorization_path": "/run/luwe/audio-device/authorization.json"
+}

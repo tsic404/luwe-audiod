@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
+use crate::graph_change::ManagedGraphChange;
 use crate::lease::reference_id;
 use crate::model::{
     AudioCard, AudioPort, AudioProfile, CaptureEndpoint, Direction, HardwareControl,
@@ -1865,6 +1866,7 @@ struct DeviceBinding {
     device_id: u64,
     card_ref: Ref,
     active_profile_index: Option<u64>,
+    serial: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -1881,6 +1883,8 @@ struct EndpointBinding {
     kind: StreamCategory,
     node_id: Option<u64>,
     is_available: bool,
+    serial: Option<u64>,
+    card_ref: Option<Ref>,
 }
 
 #[derive(Clone)]
@@ -2429,6 +2433,7 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                 device_id: device.id,
                 card_ref: device.card_ref.clone(),
                 active_profile_index: device.active_index,
+                serial: device.verified_serial,
             },
         );
     }
@@ -2577,6 +2582,8 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                 kind: record.kind,
                 node_id: Some(record.node_id),
                 is_available: record.is_available,
+                serial: record.verified_serial,
+                card_ref: record.card_ref.clone(),
             },
         );
     }
@@ -2650,6 +2657,8 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                 kind: StreamCategory::Monitor,
                 node_id: Some(playback.node_id),
                 is_available: playback.is_available,
+                serial: playback.verified_serial,
+                card_ref: playback.card_ref.clone(),
             },
         );
     }
@@ -3789,6 +3798,41 @@ struct SystemState {
     streams: BTreeMap<String, SystemStream>,
 }
 
+/// The card and input serials a route switch must seal: the hardware capture
+/// endpoints being switched and the cards that own them.
+fn route_affected_serials(
+    inventory: &SystemInventory,
+    old_endpoint: Option<&Ref>,
+    new_endpoint: &Ref,
+) -> (Vec<u64>, Vec<u64>) {
+    let mut cards = Vec::new();
+    let mut inputs = Vec::new();
+    for endpoint in [old_endpoint, Some(new_endpoint)].into_iter().flatten() {
+        let Some(binding) = inventory
+            .endpoints
+            .get(&endpoint.id)
+            .filter(|item| item.reference == *endpoint && item.kind == StreamCategory::Capture)
+        else {
+            continue;
+        };
+        if let Some(serial) = binding.serial {
+            if !inputs.contains(&serial) {
+                inputs.push(serial);
+            }
+        }
+        if let Some(card_ref) = &binding.card_ref {
+            if let Some(device) = inventory.devices.get(&card_ref.id) {
+                if let Some(serial) = device.serial {
+                    if !cards.contains(&serial) {
+                        cards.push(serial);
+                    }
+                }
+            }
+        }
+    }
+    (cards, inputs)
+}
+
 /// PipeWire graph adapter. It controls the system graph only through fixed
 /// tools against a confined runtime directory and verifies every write with a
 /// fresh `pw-dump` readback. No raw graph address is handed to clients.
@@ -3800,6 +3844,7 @@ pub struct SystemBackend {
     media_bridge: Arc<dyn MediaBridge>,
     recording_bridge: Option<Arc<RecordingMediaBridge>>,
     submit_gate: Mutex<Option<MediaSubmitGate>>,
+    managed_change: Option<ManagedGraphChange>,
     state: Mutex<SystemState>,
 }
 
@@ -3823,6 +3868,7 @@ impl SystemBackend {
             media_bridge,
             recording_bridge: None,
             submit_gate: Mutex::new(None),
+            managed_change: crate::graph_change::managed_change_from_environment(),
             state: Mutex::new(SystemState::default()),
         }
     }
@@ -3850,6 +3896,7 @@ impl SystemBackend {
             media_bridge: recording.clone(),
             recording_bridge: Some(recording),
             submit_gate: Mutex::new(None),
+            managed_change: None,
             state: Mutex::new(SystemState::default()),
         }
     }
@@ -3868,8 +3915,22 @@ impl SystemBackend {
             media_bridge,
             recording_bridge: None,
             submit_gate: Mutex::new(None),
+            managed_change: None,
             state: Mutex::new(SystemState::default()),
         }
+    }
+
+    pub fn with_managed_change(mut self, change: ManagedGraphChange) -> Self {
+        self.managed_change = Some(change);
+        self
+    }
+
+    pub fn install_managed_graph_change(&mut self, change: Option<ManagedGraphChange>) {
+        self.managed_change = change;
+    }
+
+    pub fn managed_graph_change(&self) -> Option<&ManagedGraphChange> {
+        self.managed_change.as_ref()
     }
 
     pub fn install_media_submit_gate(&self, gate: Option<MediaSubmitGate>) {
@@ -3954,6 +4015,34 @@ impl SystemBackend {
             )));
         }
         Ok(output.stdout)
+    }
+
+    /// Run one graph mutation directly in legacy deployments, or through the
+    /// managed `luwe-audio-graph-change` entry when configured: the entry
+    /// seals the affected bindings first, verifies the protected readback and
+    /// only then runs the actual command.
+    fn run_change_aware(
+        &self,
+        change: Option<&ManagedGraphChange>,
+        cards: &[u64],
+        inputs: &[u64],
+        program: &str,
+        args: &[String],
+    ) -> Result<CommandOutput, BackendError> {
+        match change {
+            Some(change) => {
+                change.verified_bindings()?;
+                let wrapped = change.wrapped_arguments(cards, inputs, program, args);
+                let stdout =
+                    self.run_write(&change.entry_program, &wrapped, "managed graph change")?;
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                })
+            }
+            None => self.run_program(program, args),
+        }
     }
 
     fn parse_inventory_output(output: CommandOutput) -> Result<SystemInventory, BackendError> {
@@ -4526,10 +4615,13 @@ impl AudioGraphBackend for SystemBackend {
                     stream.node_name.clone(),
                     stream.category,
                     stream.committed,
+                    stream.endpoint.clone(),
                 )
             })
         };
-        let Some((stream_node_id, stream_node_name, category, committed)) = record else {
+        let Some((stream_node_id, stream_node_name, category, committed, previous_endpoint)) =
+            record
+        else {
             return Ok(GraphSwitchResult {
                 verified: false,
                 link_id: String::new(),
@@ -4569,6 +4661,17 @@ impl AudioGraphBackend for SystemBackend {
                 ),
             });
         }
+        // Capture route switches seal the affected hardware capture bindings
+        // before the first graph mutation. The first mutation runs through the
+        // managed change entry; later mutations of the same switch stay direct.
+        let (cards, inputs) = match (self.managed_graph_change(), &category) {
+            (Some(change), StreamCategory::Capture) => {
+                change.verified_bindings()?;
+                route_affected_serials(&inventory, Some(&previous_endpoint), endpoint)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+        let mut pending_change = self.managed_graph_change();
         let old_links: Vec<LinkInfo> = inventory
             .links
             .iter()
@@ -4579,7 +4682,13 @@ impl AudioGraphBackend for SystemBackend {
             .collect();
         for link in &old_links {
             let args = vec!["-d".to_string(), link.link_id.to_string()];
-            let output = self.run_program(&self.tools.pw_link, &args)?;
+            let output = self.run_change_aware(
+                pending_change.take(),
+                &cards,
+                &inputs,
+                &self.tools.pw_link,
+                &args,
+            )?;
             if output.exit_code != 0 {
                 return Ok(GraphSwitchResult {
                     verified: false,
@@ -4623,7 +4732,10 @@ impl AudioGraphBackend for SystemBackend {
             };
         let output_ref = format!("{}:{}", output_port.node_name, output_port.name);
         let input_ref = format!("{}:{}", input_port.node_name, input_port.name);
-        let linked = self.run_program(
+        let linked = self.run_change_aware(
+            pending_change.take(),
+            &cards,
+            &inputs,
             &self.tools.pw_link,
             &[output_ref.clone(), input_ref.clone()],
         )?;
@@ -4737,7 +4849,32 @@ impl AudioGraphBackend for SystemBackend {
             direction.as_str()
         );
         let value = format!("{}@{}", endpoint.id, endpoint.generation);
-        self.metadata_write(&key, &value)?;
+        match self.managed_graph_change() {
+            Some(change) => {
+                change.verified_bindings()?;
+                let (cards, inputs) = if direction == Direction::Capture {
+                    route_affected_serials(&inventory, None, endpoint)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let args = vec![
+                    "-n".to_string(),
+                    POLICY_METADATA_NAME.to_string(),
+                    "0".to_string(),
+                    key.clone(),
+                    value.clone(),
+                    "s".to_string(),
+                ];
+                self.run_change_aware(
+                    Some(change),
+                    &cards,
+                    &inputs,
+                    &self.tools.pw_metadata,
+                    &args,
+                )?;
+            }
+            None => self.metadata_write(&key, &value)?,
+        }
         let confirmed = self.inventory()?;
         let readback = confirmed.metadata.get(&key).and_then(metadata_string);
         let target_still = confirmed
@@ -4893,7 +5030,48 @@ impl AudioGraphBackend for SystemBackend {
             "Profile".to_string(),
             serde_json::json!({"index": profile_binding.index}).to_string(),
         ];
-        self.run_write(&self.tools.pw_cli, &args, "apply PipeWire device profile")?;
+        // A managed deployment seals the card and its capture inputs through
+        // the real change entry before applying the new Profile. A card with
+        // no PipeWire object.serial cannot be sealed, so the switch fails
+        // closed instead of changing the profile unproven.
+        let (cards, inputs) = match self.managed_graph_change() {
+            Some(change) => {
+                let record = change.verified_bindings()?;
+                let Some(card_serial) = device.serial else {
+                    return Err(BackendError::unavailable(format!(
+                        "audio card {} has no PipeWire object.serial to seal through the managed change entry",
+                        card.id
+                    )));
+                };
+                let mut inputs =
+                    ManagedGraphChange::profile_affected_serials(&record, card_serial).1;
+                for binding in inventory.endpoints.values() {
+                    if binding.kind != StreamCategory::Capture || binding.serial.is_none() {
+                        continue;
+                    }
+                    if binding
+                        .card_ref
+                        .as_ref()
+                        .map(|item| item.id == card.id)
+                        .unwrap_or(false)
+                        && !inputs.contains(&binding.serial.expect("checked serial"))
+                    {
+                        inputs.push(binding.serial.expect("checked serial"));
+                    }
+                }
+                inputs.sort_unstable();
+                inputs.dedup();
+                (vec![card_serial], inputs)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        self.run_change_aware(
+            self.managed_graph_change(),
+            &cards,
+            &inputs,
+            &self.tools.pw_cli,
+            &args,
+        )?;
         let confirmed = self.inventory()?;
         let observed = confirmed
             .devices
@@ -5797,6 +5975,7 @@ mod command_runner_tests {
             media_bridge: Arc::new(RecordingMediaBridge::default()),
             recording_bridge: None,
             submit_gate: Mutex::new(None),
+            managed_change: None,
             state: Mutex::new(SystemState::default()),
         };
         let started = Instant::now();
@@ -6119,5 +6298,364 @@ mod managed_reap_tests {
             );
             assert_eq!(reaper.handed_off_count(), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod managed_route_change_tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const ENTRY: &str = "/usr/bin/luwe-audio-graph-change";
+
+    fn route_test_root(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("managed-route-tests")
+            .join(format!(
+                "{name}-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::SeqCst)
+            ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn route_graph() -> Vec<Json> {
+        vec![
+            json!({
+                "id": 1,
+                "type": "PipeWire:Interface:Metadata",
+                "props": {"metadata.name": "settings", "object.serial": 1},
+                "metadata": []
+            }),
+            json!({
+                "id": 10,
+                "type": "PipeWire:Interface:Device",
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Device",
+                        "device.api": "alsa",
+                        "device.path": "/dev/snd/controlC0",
+                        "api.alsa.card": 0,
+                        "object.serial": 100
+                    },
+                    "params": {
+                        "EnumProfile": [{"index": 1, "name": "output:analog-stereo"}],
+                        "Profile": [{"index": 1, "name": "output:analog-stereo", "active": true}]
+                    }
+                }
+            }),
+            json!({
+                "id": 21,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Audio/Source",
+                        "device.id": 10,
+                        "object.serial": 200,
+                        "api.alsa.card": 0,
+                        "api.alsa.device": 0,
+                        "api.alsa.pcm": "capture",
+                        "node.name": "alsa_input.pci0.analog-stereo"
+                    },
+                    "params": {"Props": [{"volume": 0.5, "mute": false, "profile": "input:analog-stereo"}]}
+                }
+            }),
+            json!({
+                "id": 31,
+                "type": "PipeWire:Interface:Port",
+                "info": {"props": {"node.id": 21, "port.id": 1, "port.name": "capture_FL", "port.direction": "out"}}
+            }),
+            json!({
+                "id": 50,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "state": "running",
+                    "props": {
+                        "media.class": "Stream/Input/Audio",
+                        "node.name": "luwe-stream-s1",
+                        "object.serial": 500,
+                        "luwe.audiod.managed": true,
+                        "luwe.audiod.stream": "s1"
+                    }
+                }
+            }),
+            json!({
+                "id": 32,
+                "type": "PipeWire:Interface:Port",
+                "info": {"props": {"node.id": 50, "port.id": 2, "port.name": "input_FL", "port.direction": "in"}}
+            }),
+        ]
+    }
+
+    struct RouteState {
+        objects: Vec<Json>,
+        events: Vec<String>,
+    }
+
+    struct RouteRunner {
+        state: Mutex<RouteState>,
+    }
+
+    impl RouteRunner {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(RouteState {
+                    objects: route_graph(),
+                    events: Vec::new(),
+                }),
+            }
+        }
+
+        fn events(&self) -> Vec<String> {
+            self.state.lock().unwrap().events.clone()
+        }
+    }
+
+    fn node_id(objects: &[Json], name: &str) -> Option<u64> {
+        objects.iter().find_map(|object| {
+            if object.get("type").and_then(Json::as_str) != Some("PipeWire:Interface:Node") {
+                return None;
+            }
+            let actual = object
+                .pointer("/info/props/node.name")
+                .and_then(Json::as_str)?;
+            (actual == name).then(|| object.get("id").and_then(Json::as_u64))?
+        })
+    }
+
+    fn port_id(objects: &[Json], node: u64, name: &str, direction: &str) -> Option<u64> {
+        objects.iter().find_map(|object| {
+            if object.get("type").and_then(Json::as_str) != Some("PipeWire:Interface:Port") {
+                return None;
+            }
+            let props = object.pointer("/info/props")?;
+            let matches = props.get("node.id").and_then(Json::as_u64) == Some(node)
+                && props.get("port.name").and_then(Json::as_str) == Some(name)
+                && props.get("port.direction").and_then(Json::as_str) == Some(direction);
+            matches.then(|| object.get("id").and_then(Json::as_u64))?
+        })
+    }
+
+    fn run_apply(state: &mut RouteState, program: &str, args: &[String]) -> CommandOutput {
+        match program {
+            "pw-link" => {
+                if args.first().map(String::as_str) == Some("-d") {
+                    let link_id = args.get(1).and_then(|value| value.parse::<u64>().ok());
+                    state.objects.retain(|object| {
+                        !(object.get("type").and_then(Json::as_str)
+                            == Some("PipeWire:Interface:Link")
+                            && Some(object.get("id").and_then(Json::as_u64).unwrap_or(0))
+                                == link_id)
+                    });
+                    return CommandOutput {
+                        exit_code: 0,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    };
+                }
+                let (output_node, output_port) = args[0].split_once(':').unwrap_or(("", ""));
+                let (input_node, input_port) = args[1].split_once(':').unwrap_or(("", ""));
+                let (Some(output_node_id), Some(input_node_id)) = (
+                    node_id(&state.objects, output_node),
+                    node_id(&state.objects, input_node),
+                ) else {
+                    return CommandOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: "unknown node".into(),
+                    };
+                };
+                let (Some(output_port_id), Some(input_port_id)) = (
+                    port_id(&state.objects, output_node_id, output_port, "out"),
+                    port_id(&state.objects, input_node_id, input_port, "in"),
+                ) else {
+                    return CommandOutput {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: "unknown port".into(),
+                    };
+                };
+                state.objects.push(json!({
+                    "id": 90,
+                    "type": "PipeWire:Interface:Link",
+                    "info": {
+                        "output-node-id": output_node_id,
+                        "output-port-id": output_port_id,
+                        "input-node-id": input_node_id,
+                        "input-port-id": input_port_id,
+                        "state": "active"
+                    }
+                }));
+                CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            }
+            "pw-metadata" => {
+                let key = args.get(3).cloned().unwrap_or_default();
+                let value = args.get(4).cloned().unwrap_or_default();
+                if let Some(metadata) = state.objects.iter_mut().find(|object| {
+                    object.get("type").and_then(Json::as_str) == Some("PipeWire:Interface:Metadata")
+                }) {
+                    let entries = metadata["metadata"].as_array_mut().unwrap();
+                    entries.retain(|entry| {
+                        entry.get("key").and_then(Json::as_str) != Some(key.as_str())
+                    });
+                    entries.push(
+                        json!({"id": 1, "key": key, "value": value, "type": "Spa:String:JSON"}),
+                    );
+                }
+                CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            }
+            _ => CommandOutput {
+                exit_code: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+        }
+    }
+
+    impl PipeWireCommandRunner for RouteRunner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            _env: &BTreeMap<String, String>,
+        ) -> Result<CommandOutput, BackendError> {
+            let mut state = self.state.lock().unwrap();
+            if program == ENTRY {
+                let separator = args.iter().position(|arg| arg == "--").unwrap();
+                let cards = args.get(1).cloned().unwrap_or_default();
+                let inputs = args.get(3).cloned().unwrap_or_default();
+                state
+                    .events
+                    .push(format!("entry cards={cards} inputs={inputs}"));
+                let apply = &args[separator + 1..];
+                return Ok(run_apply(&mut state, &apply[0], &apply[1..]));
+            }
+            match program {
+                "pw-dump" => Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: serde_json::to_string(&state.objects).unwrap(),
+                    stderr: String::new(),
+                }),
+                "pw-link" | "pw-metadata" => {
+                    state
+                        .events
+                        .push(format!("direct {program} {}", args.join(" ")));
+                    Ok(run_apply(&mut state, program, args))
+                }
+                _ => Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+            }
+        }
+    }
+
+    fn write_bindings(path: &Path) {
+        let record = json!({
+            "v": 1,
+            "group_generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "registrar_generation": "cccccccccccccccccccccccccccccccc",
+            "cards": [{
+                "serial": 100,
+                "grant": "11111111111111111111111111111111",
+                "device_instance": "22222222222222222222222222222222",
+                "binding_generation": "44444444444444444444444444444444"
+            }],
+            "inputs": [{
+                "serial": 200,
+                "card_serial": 100,
+                "actual_input": "33333333333333333333333333333333",
+                "binding_generation": "44444444444444444444444444444444"
+            }]
+        });
+        std::fs::write(path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
+
+    fn committed_backend(runner: Arc<RouteRunner>, bindings: &Path) -> SystemBackend {
+        let backend = SystemBackend::with_runner(PipeWireTools::commands(), runner, None)
+            .with_managed_change(ManagedGraphChange::for_test(ENTRY, bindings, unsafe {
+                libc::geteuid()
+            }));
+        let graph = backend.read_graph().expect("read graph");
+        let endpoint = graph.capture_endpoints[0].reference.clone();
+        backend.state.lock().unwrap().streams.insert(
+            "s1".to_string(),
+            SystemStream {
+                node_id: 50,
+                node_name: "luwe-stream-s1".to_string(),
+                endpoint,
+                category: StreamCategory::Capture,
+                committed: true,
+                media_peer: None,
+                bridge: None,
+            },
+        );
+        backend
+    }
+
+    #[test]
+    fn capture_route_switch_seals_before_the_first_link_write() {
+        let root = route_test_root("switch-route");
+        let bindings = root.join("graph-bindings.json");
+        write_bindings(&bindings);
+        let runner = Arc::new(RouteRunner::new());
+        let backend = committed_backend(runner.clone(), &bindings);
+        let graph = backend.read_graph().expect("read graph");
+        let endpoint = graph.capture_endpoints[0].reference.clone();
+
+        let result = backend
+            .switch_route("s1", &endpoint)
+            .expect("managed route switch");
+        assert!(
+            result.verified,
+            "route switch verified: {}",
+            result.evidence
+        );
+        let events = runner.events();
+        assert_eq!(events.len(), 2, "events: {events:?}");
+        assert_eq!(events[0], "entry cards=100 inputs=200");
+        assert!(
+            events[1].starts_with("direct pw-metadata -n settings 0 luwe.audio.stream.s1.route ")
+                && events[1].ends_with(" s"),
+            "events: {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capture_route_switch_refuses_before_any_link_write_when_the_record_is_missing() {
+        let root = route_test_root("switch-route-missing");
+        let bindings = root.join("graph-bindings.json");
+        let runner = Arc::new(RouteRunner::new());
+        let backend = committed_backend(runner.clone(), &bindings);
+        let graph = backend.read_graph().expect("read graph");
+        let endpoint = graph.capture_endpoints[0].reference.clone();
+
+        let error = backend
+            .switch_route("s1", &endpoint)
+            .expect_err("missing record must refuse the route switch");
+        assert_eq!(error.code, ERR_AUTHORITY_UNAVAILABLE);
+        assert!(
+            runner.events().is_empty(),
+            "no link or metadata write may run: {:?}",
+            runner.events()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

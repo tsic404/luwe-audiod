@@ -7,6 +7,7 @@
 | Developer / reviewer | [Design clause map](dev/map.md) |
 | T evidence | [Test coverage](dev/test-coverage.md) |
 | Administrator | [Operations](ops/runbook.md) |
+| Administrator / reviewer | [Managed graph bindings](ops/audio-graph-bindings.md) |
 
 The authoritative behaviour is the design repository (`tsic/lume-design`,
 `luwe/design/system-audio.md` and related identity clauses), frozen at
