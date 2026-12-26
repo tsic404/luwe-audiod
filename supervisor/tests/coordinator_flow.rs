@@ -265,7 +265,7 @@ fn stop_group_accepts_once_replays_and_rejects_changed_parameters() {
     assert_eq!(stopped, expected);
 
     h.stop_group_units_keeping_audiod();
-    h.clock.advance_ms(60);
+    h.clock.advance_ms(50);
     coordinator.tick();
 
     assert_eq!(coordinator.lifecycle_name(), "stopped");
@@ -307,7 +307,14 @@ fn stop_escalates_to_sigkill_then_quarantines_when_residue_remains() {
     let group = h.launch(&mut coordinator);
 
     let accepted = parse_response(&coordinator.handle_request(
-        &stop_request(&new_id(), BOOT, &group, "close_unproven"),
+        &stop_request_with_close_timing(
+            &new_id(),
+            BOOT,
+            &group,
+            "close_unproven",
+            h.clock.now_ns(),
+            h.clock.now_ns() + 500_000_000,
+        ),
         h.audiod_peer(),
         Some(h.audiod_peer()),
     ));
@@ -409,7 +416,7 @@ fn member_exit_stops_whole_group_without_audiod_request() {
     assert!(!stops.contains(&"luwe-audio-wireplumber.service".to_string()));
 
     h.stop_group_units();
-    h.clock.advance_ms(60);
+    h.clock.advance_ms(50);
     coordinator.tick();
     assert_eq!(coordinator.lifecycle_name(), "stopped");
     assert_eq!(coordinator.record().phase, "stopped");
@@ -450,7 +457,7 @@ fn supervisor_restart_reconciles_old_group_then_launches_next_generation() {
     assert_eq!(stops, expected);
 
     h.stop_group_units();
-    h.clock.advance_ms(60);
+    h.clock.advance_ms(50);
     second.tick();
 
     assert_eq!(second.lifecycle_name(), "launching");
@@ -636,7 +643,7 @@ fn launch_timeout_stops_partial_group_and_records_previous_generation() {
     assert_eq!(stops, vec!["luwe-audio-pipewire.service".to_string()]);
 
     h.stop_and_remove_units(&["luwe-audio-pipewire.service"]);
-    h.clock.advance_ms(60);
+    h.clock.advance_ms(50);
     coordinator.tick();
     assert_eq!(coordinator.lifecycle_name(), "stopped");
     assert_eq!(coordinator.record().phase, "stopped");
@@ -688,7 +695,7 @@ fn active_monitor_records_devices_and_connections_and_evidence_proves_closure() 
     assert_eq!(accepted["status"], "accepted");
     coordinator.tick();
     h.stop_group_units();
-    h.clock.advance_ms(60);
+    h.clock.advance_ms(50);
     coordinator.tick();
 
     assert_eq!(coordinator.lifecycle_name(), "stopped");

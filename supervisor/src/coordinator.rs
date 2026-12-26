@@ -5,7 +5,8 @@
 //! fixed members, accepts `StopGroup`, and only admits a candidate after fresh
 //! member/device/connection evidence for the previous generation is complete.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,15 +21,16 @@ use crate::kernel::KernelView;
 use crate::launch;
 use crate::protocol::{
     accepted_response, blocked_response, parse_request, response_error, valid_opaque_id,
-    verified_response, Request, ERR_AUTHORITY_UNAVAILABLE, ERR_CONFLICT, ERR_NOT_AUTHORIZED,
-    ERR_STALE_GENERATION, ERR_UNAUTHENTICATED,
+    verified_response, CloseTiming, Request, ERR_AUTHORITY_UNAVAILABLE, ERR_CONFLICT,
+    ERR_NOT_AUTHORIZED, ERR_STALE_GENERATION, ERR_UNAUTHENTICATED,
 };
 use crate::record::{
     ensure_private_dir, read_durable_last_launch_boot, write_durable_last_launch_boot,
-    AdmissionRecord, ChannelRecord, DeviceRecord, DurableLaunchMarker, EvidenceRefs, GroupRecord,
-    MemberRecord, RecordStore, RecoveryRecord, RequestAudit, StopRecord, SupervisorRecord,
+    AdmissionRecord, ChannelRecord, CloseTimingRecord, DeviceRecord, DurableLaunchMarker,
+    EvidenceRefs, GroupRecord, KillAttemptRecord, KillDispositionRecord, MemberRecord, RecordStore,
+    RecoveryRecord, RequestAudit, StopRecord, StopTimingRecord, SupervisorRecord,
 };
-use crate::systemd::{JobEntry, SystemdManager, UnitState};
+use crate::systemd::{JobEntry, KillOutcome, KillSubmission, SystemdManager, UnitState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerCred {
@@ -56,13 +58,18 @@ struct LaunchState {
 #[derive(Debug, Clone)]
 struct StopState {
     group: String,
+    request_id: String,
     stop_deadline_ns: u64,
     quarantine_deadline_ns: u64,
+    effective_kill_deadline_ns: Option<u64>,
+    timing: StopTimingRecord,
     quarantine_window_ms: u64,
     stop_issued: bool,
+    allow_supervisor_first_close: bool,
+    stopped_units: BTreeSet<String>,
     kill_issued: bool,
+    kill_round: u32,
     substitution: bool,
-    adopt_members: bool,
     closure_proven: bool,
     last_evidence_ns: Option<u64>,
     relaunch_after_stop: bool,
@@ -70,14 +77,31 @@ struct StopState {
     recovery: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+struct AdoptionOutcome {
+    substitution: bool,
+    pending: BTreeSet<String>,
+}
+
 #[derive(Debug, Clone)]
 struct WatchdogJob {
     group: String,
+    request_id: String,
     members: Vec<MemberRecord>,
     stop_deadline_ns: u64,
     quarantine_deadline_ns: u64,
+    effective_kill_deadline_ns: Option<u64>,
+    timing: StopTimingRecord,
     quarantine_window_ms: u64,
+    kill_dispatched: bool,
+    kill_round: u32,
     recovery: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SystemCloseAnchor {
+    close_issued_at_ns: u64,
+    source: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +123,347 @@ fn evidence_capture_timeout_reason() -> String {
     )
 }
 
+fn window_ns(milliseconds: u64) -> u64 {
+    milliseconds.saturating_mul(1_000_000)
+}
+
+fn ensure_recovery<'a>(
+    entry: &'a mut GroupRecord,
+    supervisor: &str,
+    now: u64,
+) -> &'a mut RecoveryRecord {
+    entry.recovery.get_or_insert_with(|| RecoveryRecord {
+        supervisor: supervisor.to_string(),
+        started_at_ns: now,
+        status: "reconciling".into(),
+        stage: "reconcile".into(),
+        reasons: Vec::new(),
+        evidence: None,
+        updated_at_ns: now,
+        kill_round: 0,
+        timing: None,
+        kill_attempts: Vec::new(),
+    })
+}
+
+fn has_possible_kill_request(round: u32, attempts: &[KillAttemptRecord]) -> bool {
+    if round > 0 && attempts.is_empty() {
+        return true;
+    }
+    attempts.iter().any(|attempt| {
+        matches!(
+            attempt.outcome,
+            KillOutcome::Pending | KillOutcome::Committed | KillOutcome::Unconfirmed
+        ) || attempt.bytes_written > 0
+    })
+}
+
+fn group_has_possible_kill_request(group: &GroupRecord) -> bool {
+    let stop = group
+        .stop
+        .as_ref()
+        .map(|stop| has_possible_kill_request(stop.kill_round, &stop.kill_attempts))
+        .unwrap_or(false);
+    let recovery = group
+        .recovery
+        .as_ref()
+        .map(|recovery| has_possible_kill_request(recovery.kill_round, &recovery.kill_attempts))
+        .unwrap_or(false);
+    stop || recovery
+}
+
+struct KillJournal<'a> {
+    store: &'a RecordStore,
+    config: &'a SupervisorConfig,
+    write_lock: &'a Mutex<()>,
+}
+
+impl KillJournal<'_> {
+    fn update_group(
+        &self,
+        group: &str,
+        now: u64,
+        update: impl FnOnce(&mut GroupRecord, &str, u64),
+    ) -> Result<(), String> {
+        let write_lock = self.write_lock;
+        let _guard = write_lock.lock().unwrap_or_else(|error| error.into_inner());
+        let loaded = self.store.load(&self.config.supervisor_invocation, now)?;
+        if loaded.corrupt || loaded.other_boot {
+            return Err("protected deployment record is unavailable".into());
+        }
+        let mut record = loaded.record;
+        let supervisor = self.config.supervisor_invocation.clone();
+        let entry = record
+            .group_mut(group)
+            .ok_or_else(|| format!("group {group} is missing from the protected record"))?;
+        update(entry, &supervisor, now);
+        entry.updated_at_ns = now;
+        record.updated_at_ns = now;
+        self.store.save(&record)
+    }
+
+    fn persist_round(
+        &self,
+        group: &str,
+        recovery: bool,
+        round: u32,
+        now: u64,
+    ) -> Result<(), String> {
+        self.update_group(group, now, |entry, supervisor, now| {
+            if recovery {
+                let record = ensure_recovery(entry, supervisor, now);
+                if record.kill_round < round {
+                    record.kill_round = round;
+                }
+                record.updated_at_ns = now;
+            } else if let Some(stop) = entry.stop.as_mut() {
+                if stop.kill_round < round {
+                    stop.kill_round = round;
+                }
+            }
+        })
+    }
+
+    fn persist_attempt(
+        &self,
+        group: &str,
+        recovery: bool,
+        attempt: &KillAttemptRecord,
+        now: u64,
+    ) -> Result<(), String> {
+        self.update_group(group, now, |entry, supervisor, now| {
+            if recovery {
+                let record = ensure_recovery(entry, supervisor, now);
+                merge_kill_attempts(&mut record.kill_attempts, std::slice::from_ref(attempt));
+                record.updated_at_ns = now;
+            } else if let Some(stop) = entry.stop.as_mut() {
+                merge_kill_attempts(&mut stop.kill_attempts, std::slice::from_ref(attempt));
+            }
+        })
+    }
+}
+
+fn merge_kill_attempts(target: &mut Vec<KillAttemptRecord>, incoming: &[KillAttemptRecord]) {
+    for attempt in incoming {
+        if let Some(existing) = target
+            .iter_mut()
+            .find(|item| !item.attempt_id.is_empty() && item.attempt_id == attempt.attempt_id)
+        {
+            if existing.outcome == KillOutcome::Pending || attempt.outcome != KillOutcome::Pending {
+                *existing = attempt.clone();
+            }
+            continue;
+        }
+        if !target.contains(attempt) {
+            target.push(attempt.clone());
+        }
+    }
+}
+
+fn append_attempts_to_group(
+    entry: &mut GroupRecord,
+    recovery: bool,
+    attempts: &[KillAttemptRecord],
+    supervisor: &str,
+    now: u64,
+) {
+    if attempts.is_empty() {
+        return;
+    }
+    if recovery {
+        let record = entry.recovery.get_or_insert_with(|| RecoveryRecord {
+            supervisor: supervisor.to_string(),
+            started_at_ns: now,
+            status: "reconciling".into(),
+            stage: "reconcile".into(),
+            reasons: Vec::new(),
+            evidence: None,
+            updated_at_ns: now,
+            kill_round: 0,
+            timing: None,
+            kill_attempts: Vec::new(),
+        });
+        merge_kill_attempts(&mut record.kill_attempts, attempts);
+        record.updated_at_ns = now;
+    } else if let Some(stop) = entry.stop.as_mut() {
+        merge_kill_attempts(&mut stop.kill_attempts, attempts);
+    }
+    entry.updated_at_ns = now;
+}
+
+fn build_stop_timing(
+    config: &SupervisorConfig,
+    group_created_at_ns: u64,
+    first_registered_at_ns: u64,
+    origin: &StopOrigin,
+    anchor: Option<&SystemCloseAnchor>,
+) -> StopTimingRecord {
+    let stop_deadline_ns =
+        first_registered_at_ns.saturating_add(window_ns(config.policy.stop_window_ms));
+    let deployment_window_end_ns =
+        stop_deadline_ns.saturating_add(window_ns(config.policy.kill_window_ms));
+    let cap_ns = window_ns(config.policy.c_r5_window_ms());
+    let conservative_accounting = first_registered_at_ns
+        .saturating_add(cap_ns)
+        .min(deployment_window_end_ns);
+    let mut timing = StopTimingRecord {
+        first_registered_at_ns,
+        stop_deadline_ns,
+        deployment_window_end_ns,
+        close_issued_at_ns: None,
+        close_source: "unproven".into(),
+        first_close_proven: false,
+        reported_close_timing: None,
+        close_timing_status: "missing".into(),
+        c_r5_deadline_ns: None,
+        effective_kill_deadline_ns: None,
+        accounting_deadline_ns: conservative_accounting,
+    };
+    match origin {
+        StopOrigin::Request { close_timing, .. } => match *close_timing {
+            CloseTiming::Missing => {
+                timing.close_timing_status = "missing".into();
+            }
+            CloseTiming::Invalid => {
+                timing.close_timing_status = "invalid".into();
+            }
+            CloseTiming::Valid {
+                issued_at_ns,
+                deadline_ns,
+            } => {
+                timing.reported_close_timing = Some(CloseTimingRecord {
+                    issued_at_ns,
+                    deadline_ns,
+                });
+                let validation = if issued_at_ns < group_created_at_ns {
+                    Err("issued_at_ns precedes group creation")
+                } else if issued_at_ns > first_registered_at_ns {
+                    Err("issued_at_ns is later than stop registration")
+                } else if deadline_ns < issued_at_ns {
+                    Err("deadline_ns precedes issued_at_ns")
+                } else if deadline_ns > issued_at_ns.saturating_add(cap_ns) {
+                    Err("deadline_ns exceeds issued_at_ns plus the verified C-R5 window")
+                } else {
+                    Ok(())
+                };
+                match validation {
+                    Ok(()) => {
+                        let effective = deadline_ns.min(deployment_window_end_ns);
+                        timing.close_issued_at_ns = Some(issued_at_ns);
+                        timing.close_source = "audiod_close_timing".into();
+                        timing.first_close_proven = true;
+                        timing.close_timing_status = "accepted".into();
+                        timing.c_r5_deadline_ns = Some(deadline_ns);
+                        timing.effective_kill_deadline_ns = Some(effective);
+                    }
+                    Err(reason) => {
+                        timing.close_timing_status = format!("rejected: {reason}");
+                    }
+                }
+            }
+        },
+        StopOrigin::Synthetic { .. } => match anchor {
+            Some(anchor)
+                if anchor.close_issued_at_ns >= group_created_at_ns
+                    && anchor.close_issued_at_ns <= first_registered_at_ns =>
+            {
+                let c_r5 = anchor.close_issued_at_ns.saturating_add(cap_ns);
+                timing.close_issued_at_ns = Some(anchor.close_issued_at_ns);
+                timing.close_source = anchor.source.clone();
+                timing.close_timing_status =
+                    "observed_exit_timestamp_not_proven_first_close".into();
+                timing.c_r5_deadline_ns = Some(c_r5);
+                timing.effective_kill_deadline_ns = Some(c_r5.min(deployment_window_end_ns));
+            }
+            Some(_) => {
+                timing.close_timing_status = "synthetic_anchor_rejected".into();
+            }
+            None => {
+                timing.close_timing_status = "unproven_first_close".into();
+            }
+        },
+    }
+    timing
+}
+
+fn legacy_stop_timing(config: &SupervisorConfig, accepted_at_ns: u64) -> StopTimingRecord {
+    let stop_deadline_ns = accepted_at_ns.saturating_add(window_ns(config.policy.stop_window_ms));
+    let deployment_window_end_ns =
+        stop_deadline_ns.saturating_add(window_ns(config.policy.kill_window_ms));
+    let cap_ns = window_ns(config.policy.c_r5_window_ms());
+    StopTimingRecord {
+        first_registered_at_ns: accepted_at_ns,
+        stop_deadline_ns,
+        deployment_window_end_ns,
+        close_issued_at_ns: None,
+        close_source: "unproven".into(),
+        first_close_proven: false,
+        reported_close_timing: None,
+        close_timing_status: "legacy_missing".into(),
+        c_r5_deadline_ns: None,
+        effective_kill_deadline_ns: None,
+        accounting_deadline_ns: accepted_at_ns
+            .saturating_add(cap_ns)
+            .min(deployment_window_end_ns),
+    }
+}
+
+fn record_supervisor_first_close(
+    config: &SupervisorConfig,
+    timing: &mut StopTimingRecord,
+    close_issued_at_ns: u64,
+) {
+    if timing.first_close_proven || timing.close_issued_at_ns.is_some() {
+        return;
+    }
+    let c_r5 = close_issued_at_ns.saturating_add(window_ns(config.policy.c_r5_window_ms()));
+    let effective = c_r5.min(timing.deployment_window_end_ns);
+    timing.close_issued_at_ns = Some(close_issued_at_ns);
+    timing.close_source = "supervisor_stop_unit".into();
+    timing.first_close_proven = true;
+    timing.close_timing_status = "supervisor_first_close_recorded".into();
+    timing.c_r5_deadline_ns = Some(c_r5);
+    timing.effective_kill_deadline_ns = Some(effective);
+}
+
+fn close_timing_matches(recorded: &StopTimingRecord, incoming: CloseTiming) -> bool {
+    match incoming {
+        CloseTiming::Missing => recorded.close_timing_status == "missing",
+        CloseTiming::Invalid => recorded.close_timing_status == "invalid",
+        CloseTiming::Valid {
+            issued_at_ns,
+            deadline_ns,
+        } => recorded
+            .reported_close_timing
+            .as_ref()
+            .map(|timing| timing.issued_at_ns == issued_at_ns && timing.deadline_ns == deadline_ns)
+            .unwrap_or(false),
+    }
+}
+
+fn exit_anchor_for_member(
+    member: &MemberRecord,
+    state: &UnitState,
+    group_created_at_ns: u64,
+    now_ns: u64,
+) -> Option<SystemCloseAnchor> {
+    let recorded = member.invocation.as_deref()?;
+    if state.invocation_id.as_deref() != Some(recorded) {
+        return None;
+    }
+    if state.exec_main_exit_monotonic == 0 {
+        return None;
+    }
+    let exit_ns = state.exec_main_exit_monotonic.saturating_mul(1_000);
+    if exit_ns < group_created_at_ns || exit_ns > now_ns {
+        return None;
+    }
+    Some(SystemCloseAnchor {
+        close_issued_at_ns: exit_ns,
+        source: "systemd_exec_main_exit".into(),
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DeadlineState {
     closure_proven: bool,
@@ -114,6 +479,7 @@ struct WatchdogShared {
     kill_generation: AtomicU64,
     deadline: Mutex<DeadlineState>,
     reasons: Mutex<Vec<String>>,
+    kill_attempts: Mutex<Vec<KillAttemptRecord>>,
     store: RecordStore,
     config: SupervisorConfig,
     kernel: Arc<dyn KernelView>,
@@ -140,11 +506,17 @@ impl WatchdogShared {
         }
     }
 
-    fn complete_kill(&self, generation: u64, extra: Vec<String>) {
+    fn complete_kill(&self, generation: u64, extra: Vec<String>, attempts: Vec<KillAttemptRecord>) {
         // An outstanding kill worker from a previous stop must not mutate
         // the state of a later stop or a cancelled job.
         if self.cancelled() || generation != self.kill_generation.load(Ordering::SeqCst) {
             return;
+        }
+        if !attempts.is_empty() {
+            merge_kill_attempts(
+                &mut self.kill_attempts.lock().unwrap_or_else(|e| e.into_inner()),
+                &attempts,
+            );
         }
         if !extra.is_empty() {
             self.reasons
@@ -178,11 +550,51 @@ impl WatchdogShared {
         std::mem::take(&mut self.reasons.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
+    fn take_kill_attempts(&self) -> Vec<KillAttemptRecord> {
+        std::mem::take(&mut self.kill_attempts.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn mark_kill_dispatched(&self, round: u32) -> Option<WatchdogJob> {
+        let mut guard = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        let job = guard.as_mut()?;
+        job.kill_dispatched = true;
+        if job.kill_round < round {
+            job.kill_round = round;
+        }
+        Some(job.clone())
+    }
+
+    fn update_timing(
+        &self,
+        group: &str,
+        timing: StopTimingRecord,
+        effective_kill_deadline_ns: Option<u64>,
+        quarantine_deadline_ns: u64,
+    ) {
+        let mut guard = self.job.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(job) = guard.as_mut() else {
+            return;
+        };
+        if job.group != group {
+            return;
+        }
+        job.timing = timing;
+        job.effective_kill_deadline_ns = effective_kill_deadline_ns;
+        job.quarantine_deadline_ns = quarantine_deadline_ns;
+    }
+
     fn closure_proven(&self) -> bool {
         self.deadline
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .closure_proven
+    }
+
+    fn is_expired(&self) -> bool {
+        self.deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .expired
     }
 
     fn deadline_passed(&self, now: u64, quarantine_deadline_ns: u64, closure_proven: bool) -> bool {
@@ -238,6 +650,16 @@ impl WatchdogShared {
     }
 
     fn expire_if_due(&self, now: u64) {
+        self.expire(now, false);
+    }
+
+    /// Used right before the watchdog exits its loop: at the exact deadline
+    /// the terminal quarantine verdict must still be persisted.
+    fn expire_before_exit(&self, now: u64) {
+        self.expire(now, true);
+    }
+
+    fn expire(&self, now: u64, include_deadline_equality: bool) {
         let Some(job) = self.current_job() else {
             return;
         };
@@ -252,7 +674,12 @@ impl WatchdogShared {
                     _ => return,
                 }
             } else {
-                if now <= job.quarantine_deadline_ns {
+                let due = if include_deadline_equality {
+                    now >= job.quarantine_deadline_ns
+                } else {
+                    now > job.quarantine_deadline_ns
+                };
+                if !due {
                     return;
                 }
                 quarantine_deadline_reason(job.quarantine_window_ms)
@@ -286,6 +713,11 @@ impl WatchdogShared {
             record.quarantine_reasons.push(reason.to_string());
         }
         let supervisor = self.config.supervisor_invocation.clone();
+        let attempts = self
+            .kill_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(entry) = record.group_mut(group) {
             if recovery {
                 let entry_recovery = entry.recovery.get_or_insert_with(|| RecoveryRecord {
@@ -296,6 +728,9 @@ impl WatchdogShared {
                     reasons: Vec::new(),
                     evidence: None,
                     updated_at_ns: now,
+                    kill_round: 0,
+                    timing: None,
+                    kill_attempts: Vec::new(),
                 });
                 entry_recovery.status = "quarantined".into();
                 entry_recovery.stage = "watchdog_deadline".into();
@@ -303,6 +738,7 @@ impl WatchdogShared {
                     entry_recovery.reasons.push(reason.to_string());
                 }
                 entry_recovery.updated_at_ns = now;
+                merge_kill_attempts(&mut entry_recovery.kill_attempts, &attempts);
                 entry.updated_at_ns = now;
             } else {
                 entry.phase = "quarantined".into();
@@ -313,6 +749,7 @@ impl WatchdogShared {
                     if !stop.result_reasons.iter().any(|item| item == reason) {
                         stop.result_reasons.push(reason.to_string());
                     }
+                    merge_kill_attempts(&mut stop.kill_attempts, &attempts);
                 }
                 entry.notes.push(reason.to_string());
             }
@@ -358,6 +795,11 @@ impl StopWatchdog {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.shared
+            .kill_attempts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if self.thread.is_some() {
             return;
         }
@@ -374,6 +816,25 @@ impl StopWatchdog {
         }
     }
 
+    fn mark_kill_dispatched(&self, round: u32) -> Option<WatchdogJob> {
+        self.shared.mark_kill_dispatched(round)
+    }
+
+    fn update_timing(
+        &self,
+        group: &str,
+        timing: StopTimingRecord,
+        effective_kill_deadline_ns: Option<u64>,
+        quarantine_deadline_ns: u64,
+    ) {
+        self.shared.update_timing(
+            group,
+            timing,
+            effective_kill_deadline_ns,
+            quarantine_deadline_ns,
+        );
+    }
+
     fn finish(&mut self) {
         self.shared.cancelled.store(true, Ordering::SeqCst);
         self.shared.kill_generation.fetch_add(1, Ordering::SeqCst);
@@ -388,9 +849,9 @@ impl StopWatchdog {
         self.shared.try_claim_kill()
     }
 
-    fn complete_kill(&self, extra: Vec<String>) {
+    fn complete_kill(&self, extra: Vec<String>, attempts: Vec<KillAttemptRecord>) {
         let generation = self.shared.kill_generation.load(Ordering::SeqCst);
-        self.shared.complete_kill(generation, extra);
+        self.shared.complete_kill(generation, extra, attempts);
     }
 
     fn wait_kill_done(&self, timeout: Duration) -> bool {
@@ -401,11 +862,19 @@ impl StopWatchdog {
         self.shared.take_reasons()
     }
 
+    fn take_kill_attempts(&self) -> Vec<KillAttemptRecord> {
+        self.shared.take_kill_attempts()
+    }
+
     fn prove_closure(&self, now_ns: u64) -> bool {
         self.shared.prove_closure(
             now_ns,
             STOP_EVIDENCE_CAPTURE_BUDGET_MS.saturating_mul(1_000_000),
         )
+    }
+
+    fn is_expired(&self) -> bool {
+        self.shared.is_expired()
     }
 
     fn deadline_passed(&self, now: u64, quarantine_deadline_ns: u64, closure_proven: bool) -> bool {
@@ -439,75 +908,239 @@ fn watchdog_loop(shared: Arc<WatchdogShared>) {
             break;
         };
         let now = shared.kernel.monotonic_now_ns();
-        if now >= job.stop_deadline_ns && !shared.closure_proven() && shared.try_claim_kill() {
+        if now >= job.stop_deadline_ns
+            && !shared.closure_proven()
+            && !job.kill_dispatched
+            && shared.try_claim_kill()
+        {
             // Run the per-member manager calls in their own worker so a slow
             // or blocked kill cannot keep this loop from persisting the
             // C-R5 quarantine deadline.
             let generation = shared.kill_generation.load(Ordering::SeqCst);
+            let round = job.kill_round.saturating_add(1);
+            let kill_job = shared.mark_kill_dispatched(round).unwrap_or_else(|| {
+                let mut updated = job.clone();
+                updated.kill_dispatched = true;
+                updated.kill_round = round;
+                updated
+            });
             let kill_shared = shared.clone();
-            let kill_job = job.clone();
+            let sampled_now = now;
             thread::spawn(move || {
-                let reasons = perform_watchdog_kill(&kill_job, &kill_shared);
-                kill_shared.complete_kill(generation, reasons);
+                let (reasons, attempts) =
+                    perform_watchdog_kill(&kill_job, &kill_shared, sampled_now);
+                kill_shared.complete_kill(generation, reasons, attempts);
             });
         }
         // Re-sample after dispatch; the deadline check must not reuse a
         // timestamp sampled before the kill escalation was handed off.
         let now = shared.kernel.monotonic_now_ns();
         shared.expire_if_due(now);
+        // Quarantine records the C-R5 verdict but does not cancel the
+        // declared stop/kill window: verified lingering members must still
+        // be killed before the absolute kill deadline, and never after it.
+        if !shared.closure_proven() && now >= job.quarantine_deadline_ns {
+            shared.expire_before_exit(now);
+            if shared.is_expired() {
+                break;
+            }
+        }
         thread::sleep(Duration::from_millis(5));
     }
 }
 
-fn perform_watchdog_kill(job: &WatchdogJob, shared: &WatchdogShared) -> Vec<String> {
+fn perform_watchdog_kill(
+    job: &WatchdogJob,
+    shared: &WatchdogShared,
+    now: u64,
+) -> (Vec<String>, Vec<KillAttemptRecord>) {
+    let journal = KillJournal {
+        store: &shared.store,
+        config: &shared.config,
+        write_lock: &shared.write_lock,
+    };
+    let round = job.kill_round.max(1);
+    if let Err(error) = journal.persist_round(&job.group, job.recovery, round, now) {
+        return (
+            vec![format!("cannot persist kill round intent: {error}")],
+            Vec::new(),
+        );
+    }
     kill_verified_members(
         shared.kernel.as_ref(),
         shared.systemd.as_ref(),
-        &job.members,
+        &journal,
+        &KillRound {
+            group_id: &job.group,
+            recovery: job.recovery,
+            members: &job.members,
+            timing: &job.timing,
+            request_id: &job.request_id,
+            effective_kill_deadline_ns: job.effective_kill_deadline_ns,
+            round,
+            sampled_now: now,
+        },
     )
+}
+
+struct KillRound<'a> {
+    group_id: &'a str,
+    recovery: bool,
+    members: &'a [MemberRecord],
+    timing: &'a StopTimingRecord,
+    request_id: &'a str,
+    effective_kill_deadline_ns: Option<u64>,
+    round: u32,
+    sampled_now: u64,
 }
 
 fn kill_verified_members(
     kernel: &dyn KernelView,
     systemd: &dyn SystemdManager,
-    members: &[MemberRecord],
-) -> Vec<String> {
+    journal: &KillJournal<'_>,
+    round: &KillRound<'_>,
+) -> (Vec<String>, Vec<KillAttemptRecord>) {
+    let KillRound {
+        group_id,
+        recovery,
+        members,
+        timing,
+        request_id,
+        effective_kill_deadline_ns,
+        round,
+        sampled_now,
+    } = *round;
     let mut reasons = Vec::new();
+    let mut attempts = Vec::new();
+    let scope = if recovery { "recovery" } else { "stop" };
     for member in members {
         if !member.started {
             continue;
         }
-        let Some(recorded) = member.invocation.as_deref() else {
-            reasons.push(format!(
-                "refusing SIGKILL for {}: recorded invocation is missing",
-                member.unit
+        let attempt_id = format!(
+            "{group_id}:{scope}:{round}:{}:{}",
+            member.unit,
+            member.invocation.as_deref().unwrap_or("missing")
+        );
+        let make_attempt = |submission: KillSubmission| {
+            kill_attempt_record(
+                &attempt_id,
+                request_id,
+                member,
+                effective_kill_deadline_ns,
+                submission,
+            )
+        };
+        let invocation_id = member.invocation.clone();
+        if invocation_id.is_none() {
+            let submission = KillSubmission::not_issued("recorded invocation is missing");
+            submit_kill_attempt(
+                journal,
+                group_id,
+                recovery,
+                &mut attempts,
+                &mut reasons,
+                make_attempt(submission),
+                sampled_now,
+            );
+            continue;
+        }
+        let recorded = member.invocation.as_deref().expect("checked above");
+        let Some(deadline_ns) = effective_kill_deadline_ns else {
+            let submission = KillSubmission::not_issued(format!(
+                "verified kill deadline is unavailable ({}); first close is not proven",
+                timing.close_timing_status
             ));
+            submit_kill_attempt(
+                journal,
+                group_id,
+                recovery,
+                &mut attempts,
+                &mut reasons,
+                make_attempt(submission),
+                sampled_now,
+            );
             continue;
         };
+        if kernel.monotonic_now_ns() >= deadline_ns {
+            let submission = KillSubmission::expired(
+                "verified deadline expired before any KillUnit byte was written",
+            );
+            submit_kill_attempt(
+                journal,
+                group_id,
+                recovery,
+                &mut attempts,
+                &mut reasons,
+                make_attempt(submission),
+                kernel.monotonic_now_ns(),
+            );
+            continue;
+        }
         let state = match systemd.show_unit(&member.unit) {
             Ok(state) => state,
             Err(error) => {
-                reasons.push(format!(
-                    "cannot verify {} before SIGKILL: {error}",
-                    member.unit
+                let submission = KillSubmission::not_issued(format!(
+                    "cannot verify target before SIGKILL: {error}"
                 ));
+                submit_kill_attempt(
+                    journal,
+                    group_id,
+                    recovery,
+                    &mut attempts,
+                    &mut reasons,
+                    make_attempt(submission),
+                    kernel.monotonic_now_ns(),
+                );
                 continue;
             }
         };
+        if kernel.monotonic_now_ns() >= deadline_ns {
+            let submission =
+                KillSubmission::expired("verified deadline expired while verifying the target");
+            submit_kill_attempt(
+                journal,
+                group_id,
+                recovery,
+                &mut attempts,
+                &mut reasons,
+                make_attempt(submission),
+                kernel.monotonic_now_ns(),
+            );
+            continue;
+        }
         if state.invocation_id.as_deref() != Some(recorded) {
-            reasons.push(format!(
-                "refusing SIGKILL for {}: current invocation {:?} does not match recorded {recorded}",
-                member.unit, state.invocation_id
+            let submission = KillSubmission::not_issued(format!(
+                "current invocation {:?} does not match recorded {recorded}",
+                state.invocation_id
             ));
+            submit_kill_attempt(
+                journal,
+                group_id,
+                recovery,
+                &mut attempts,
+                &mut reasons,
+                make_attempt(submission),
+                kernel.monotonic_now_ns(),
+            );
             continue;
         }
         if !state.control_group.is_empty()
             && member.cgroup.as_deref() != Some(state.control_group.as_str())
         {
-            reasons.push(format!(
-                "refusing SIGKILL for {}: cgroup {} does not match recorded {:?}",
-                member.unit, state.control_group, member.cgroup
+            let submission = KillSubmission::not_issued(format!(
+                "cgroup {} does not match recorded {:?}",
+                state.control_group, member.cgroup
             ));
+            submit_kill_attempt(
+                journal,
+                group_id,
+                recovery,
+                &mut attempts,
+                &mut reasons,
+                make_attempt(submission),
+                kernel.monotonic_now_ns(),
+            );
             continue;
         }
         let cgroup = member
@@ -515,13 +1148,124 @@ fn kill_verified_members(
             .clone()
             .unwrap_or_else(|| unit_cgroup_path(&member.unit));
         let populated = kernel.cgroup_populated(&cgroup).ok().flatten().unwrap_or(1);
-        if !state.is_terminated() || populated > 0 {
-            if let Err(error) = systemd.kill_unit(&member.unit, "SIGKILL") {
-                reasons.push(format!("SIGKILL for {} failed: {error}", member.unit));
-            }
+        if state.is_terminated() && populated == 0 {
+            let submission = KillSubmission::not_issued(
+                "target was already terminated before SIGKILL; no kill request was written",
+            );
+            submit_kill_attempt(
+                journal,
+                group_id,
+                recovery,
+                &mut attempts,
+                &mut reasons,
+                make_attempt(submission),
+                kernel.monotonic_now_ns(),
+            );
+            continue;
+        }
+        let pending = make_attempt(KillSubmission {
+            outcome: KillOutcome::Pending,
+            reason: None,
+            send_stage: "not_started".into(),
+            ..KillSubmission::default()
+        });
+        merge_kill_attempts(&mut attempts, std::slice::from_ref(&pending));
+        if let Err(error) =
+            journal.persist_attempt(group_id, recovery, &pending, kernel.monotonic_now_ns())
+        {
+            let submission = KillSubmission::not_issued(format!(
+                "cannot persist kill intent before sending: {error}"
+            ));
+            submit_kill_attempt(
+                journal,
+                group_id,
+                recovery,
+                &mut attempts,
+                &mut reasons,
+                make_attempt(submission),
+                kernel.monotonic_now_ns(),
+            );
+            continue;
+        }
+        let now_ns = || kernel.monotonic_now_ns();
+        let submission =
+            systemd.kill_unit_within(&member.unit, "SIGKILL", Some(deadline_ns), &now_ns);
+        submit_kill_attempt(
+            journal,
+            group_id,
+            recovery,
+            &mut attempts,
+            &mut reasons,
+            make_attempt(submission),
+            kernel.monotonic_now_ns(),
+        );
+    }
+    (reasons, attempts)
+}
+
+fn submit_kill_attempt(
+    journal: &KillJournal<'_>,
+    group_id: &str,
+    recovery: bool,
+    attempts: &mut Vec<KillAttemptRecord>,
+    reasons: &mut Vec<String>,
+    attempt: KillAttemptRecord,
+    now_ns: u64,
+) {
+    let reason_text = match attempt.outcome {
+        KillOutcome::Committed | KillOutcome::Pending => None,
+        KillOutcome::Expired => Some(format!(
+            "stop/kill window expired before SIGKILL for {} was committed",
+            attempt.unit
+        )),
+        KillOutcome::NotIssued => Some(format!(
+            "SIGKILL for {} was not issued: {}",
+            attempt.unit,
+            attempt.reason.clone().unwrap_or_default()
+        )),
+        KillOutcome::Unconfirmed => Some(format!(
+            "SIGKILL for {} was not confirmed within the kill window: {}",
+            attempt.unit,
+            attempt.reason.clone().unwrap_or_default()
+        )),
+    };
+    if let Some(reason) = reason_text {
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
         }
     }
-    reasons
+    merge_kill_attempts(attempts, std::slice::from_ref(&attempt));
+    if let Err(error) = journal.persist_attempt(group_id, recovery, &attempt, now_ns) {
+        reasons.push(format!(
+            "cannot persist kill diagnostic for {}: {error}",
+            attempt.unit
+        ));
+    }
+}
+
+fn kill_attempt_record(
+    attempt_id: &str,
+    request_id: &str,
+    member: &MemberRecord,
+    effective_kill_deadline_ns: Option<u64>,
+    submission: KillSubmission,
+) -> KillAttemptRecord {
+    KillAttemptRecord {
+        attempt_id: attempt_id.to_string(),
+        request_id: request_id.to_string(),
+        unit: member.unit.clone(),
+        invocation_id: member.invocation.clone(),
+        signal: "SIGKILL".into(),
+        effective_kill_deadline_ns,
+        outcome: submission.outcome,
+        reason: submission.reason,
+        send_stage: submission.send_stage,
+        write_started_at_ns: submission.write_started_at_ns,
+        write_completed_at_ns: submission.write_completed_at_ns,
+        bytes_written: submission.bytes_written,
+        reply_observed_at_ns: submission.reply_observed_at_ns,
+        validation_completed_at_ns: submission.validation_completed_at_ns,
+    }
 }
 #[derive(Debug, Clone)]
 enum StopOrigin {
@@ -531,10 +1275,17 @@ enum StopOrigin {
         caller_pid: u32,
         caller_uid: u32,
         caller_start_time: u64,
+        close_timing: CloseTiming,
     },
     Synthetic {
         reason: String,
     },
+}
+
+impl StopOrigin {
+    fn allows_supervisor_first_close(&self) -> bool {
+        matches!(self, StopOrigin::Synthetic { reason } if reason == "authority_lost")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -592,6 +1343,7 @@ impl Coordinator {
                 expired: false,
             }),
             reasons: Mutex::new(Vec::new()),
+            kill_attempts: Mutex::new(Vec::new()),
             store: store.clone(),
             config: config.clone(),
             kernel: kernel.clone(),
@@ -700,18 +1452,19 @@ impl Coordinator {
                     .as_ref()
                     .map(|stop| stop.reason.clone())
                     .unwrap_or_else(|| "authority_lost".into());
-                return self.begin_stop_inner(
+                return self.begin_stop_with_anchor(
                     StopOrigin::Synthetic { reason },
                     true,
                     now,
                     Some(latest.group),
+                    None,
                 );
             }
             // Reconcile a group left behind by a previous supervisor instance:
             // stop it first, collect fresh evidence, then only launch a new
             // generation if that evidence is complete.
             self.record.current_group = Some(latest.group.clone());
-            self.begin_stop_inner(
+            self.begin_stop_with_anchor(
                 StopOrigin::Synthetic {
                     reason: latest
                         .stop
@@ -721,6 +1474,7 @@ impl Coordinator {
                 },
                 true,
                 now,
+                None,
                 None,
             )?;
             return Ok(());
@@ -793,6 +1547,10 @@ impl Coordinator {
             return Ok(());
         }
         let now = self.now_ns();
+        if let Err(reasons) = self.resolve_old_kill_dispositions(now) {
+            self.quarantine_record(reasons)?;
+            return Ok(());
+        }
         let mut group = GroupRecord::new(
             &candidate,
             &self.config.supervisor_invocation,
@@ -870,6 +1628,104 @@ impl Coordinator {
         }
     }
 
+    fn disposition_is_valid(
+        &self,
+        group: &GroupRecord,
+        disposition: &KillDispositionRecord,
+    ) -> bool {
+        !disposition.source.trim().is_empty()
+            && disposition.boot == self.config.boot_id
+            && disposition.group == group.group
+            && disposition.all_requests_disposed
+            && disposition.observed_at_ns >= group.created_at_ns
+    }
+
+    fn read_kill_disposition(
+        &self,
+        group: &GroupRecord,
+    ) -> Result<Option<KillDispositionRecord>, String> {
+        let Some(path) = &self.config.policy.kill_disposition.disposition_path else {
+            return Ok(None);
+        };
+        let raw = fs::read_to_string(path)
+            .map_err(|error| format!("cannot read kill disposition {}: {error}", path.display()))?;
+        let disposition: KillDispositionRecord = serde_json::from_str(&raw)
+            .map_err(|error| format!("malformed kill disposition {}: {error}", path.display()))?;
+        if disposition.boot != self.config.boot_id {
+            return Err("kill disposition is for a different boot".into());
+        }
+        if disposition.group != group.group {
+            return Err("kill disposition names a different group".into());
+        }
+        if disposition.source.trim().is_empty() {
+            return Err("kill disposition has no authoritative source".into());
+        }
+        if disposition.observed_at_ns < group.created_at_ns {
+            return Err("kill disposition predates the recorded group".into());
+        }
+        if !disposition.all_requests_disposed {
+            return Err("kill disposition does not prove all old requests were disposed".into());
+        }
+        Ok(Some(disposition))
+    }
+
+    fn resolve_old_kill_dispositions(&mut self, now: u64) -> Result<(), Vec<String>> {
+        let group_ids: Vec<String> = self
+            .record
+            .groups
+            .iter()
+            .filter(|group| group_has_possible_kill_request(group))
+            .map(|group| group.group.clone())
+            .collect();
+        let mut reasons = Vec::new();
+        let mut changed = false;
+        for group_id in group_ids {
+            let Some(group) = self.record.group(&group_id).cloned() else {
+                continue;
+            };
+            if group
+                .kill_disposition
+                .as_ref()
+                .map(|disposition| self.disposition_is_valid(&group, disposition))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            match self.read_kill_disposition(&group) {
+                Ok(Some(disposition)) => {
+                    if let Some(entry) = self.record.group_mut(&group_id) {
+                        entry.kill_disposition = Some(disposition);
+                        entry.updated_at_ns = now;
+                        changed = true;
+                    }
+                }
+                Ok(None) => reasons.push(format!(
+                    "old KillUnit requests for group {group_id} are not proven disposed: no authoritative disposition evidence is configured"
+                )),
+                Err(error) => reasons.push(format!(
+                    "old KillUnit requests for group {group_id} are not proven disposed: {error}"
+                )),
+            }
+        }
+        if changed {
+            self.record.updated_at_ns = now;
+            let _ = self.save();
+        }
+        if reasons.is_empty() {
+            Ok(())
+        } else {
+            Err(reasons)
+        }
+    }
+
+    fn record_group_note_once(&mut self, group: &str, note: String) {
+        if let Some(entry) = self.record.group_mut(group) {
+            if !entry.notes.contains(&note) {
+                entry.notes.push(note);
+            }
+        }
+    }
+
     pub fn tick(&mut self) {
         if !self.started {
             return;
@@ -912,6 +1768,7 @@ impl Coordinator {
         };
         let mut changed = false;
         let mut failed = false;
+        let mut failure_anchor: Option<SystemCloseAnchor> = None;
         let mut active_count = 0usize;
         for unit in FIXED_UNITS {
             let state = match self.systemd.show_unit(unit) {
@@ -925,6 +1782,7 @@ impl Coordinator {
                 .member(unit)
                 .cloned()
                 .unwrap_or_else(|| MemberRecord::new(unit));
+            let mut env_pending = false;
             if let Some(invocation) = state
                 .invocation_id
                 .clone()
@@ -944,10 +1802,13 @@ impl Coordinator {
                     && state.main_pid > 0
                     && !self.process_matches_member_env(state.main_pid, &group_id, &invocation)
                 {
-                    failed = true;
-                    break;
+                    // The unit may be between fork and exec; `/proc/<pid>/environ`
+                    // does not carry the unit environment until exec completes.
+                    // Keep waiting for the exact invocation/group environment
+                    // instead of failing the launch on that transient window.
+                    env_pending = true;
                 }
-                if member.started || state.main_pid > 0 {
+                if !env_pending && (member.started || state.main_pid > 0) {
                     let main_start_time = if state.main_pid > 0 {
                         self.kernel.process_start_time(state.main_pid).unwrap_or(0)
                     } else {
@@ -983,12 +1844,16 @@ impl Coordinator {
                 }
             }
             if state.active_state == "failed" {
+                failure_anchor =
+                    exit_anchor_for_member(&member, &state, group_snapshot.created_at_ns, now);
                 failed = true;
                 break;
             }
-            if state.is_active() {
+            if state.is_active() && !env_pending {
                 active_count += 1;
             } else if member.started && state.is_terminated() {
+                failure_anchor =
+                    exit_anchor_for_member(&member, &state, group_snapshot.created_at_ns, now);
                 failed = true;
                 break;
             }
@@ -999,12 +1864,14 @@ impl Coordinator {
             }
         }
         if failed {
-            let _ = self.begin_stop(
+            let _ = self.begin_stop_with_anchor(
                 StopOrigin::Synthetic {
                     reason: "graph_failed".into(),
                 },
                 false,
                 now,
+                None,
+                failure_anchor,
             );
             return;
         }
@@ -1113,12 +1980,15 @@ impl Coordinator {
                 || (!state.control_group.is_empty()
                     && member.cgroup.as_deref() != Some(state.control_group.as_str()))
             {
-                let _ = self.begin_stop(
+                let anchor = exit_anchor_for_member(&member, &state, group.created_at_ns, now);
+                let _ = self.begin_stop_with_anchor(
                     StopOrigin::Synthetic {
                         reason: "graph_failed".into(),
                     },
                     false,
                     now,
+                    None,
+                    anchor,
                 );
                 return;
             }
@@ -1195,6 +2065,7 @@ impl Coordinator {
             }
         }
         if let Ok(sockets) = self.kernel.unix_sockets() {
+            let mut live_channels: Vec<ChannelRecord> = Vec::new();
             let managed: Vec<String> = self
                 .config
                 .policy
@@ -1213,18 +2084,12 @@ impl Coordinator {
                     if !managed_path {
                         continue;
                     }
-                    let channel = ChannelRecord {
+                    live_channels.push(ChannelRecord {
                         kind: "listener".into(),
                         path: Some(path),
                         inode: socket.inode,
                         first_seen_ns: now,
-                    };
-                    if let Some(group) = self.record.group_mut(&group_id) {
-                        if group.add_channel(channel) {
-                            group.updated_at_ns = now;
-                            changed = true;
-                        }
-                    }
+                    });
                 }
             }
             let mut group_cgroups: BTreeSet<String> = BTreeSet::new();
@@ -1239,23 +2104,32 @@ impl Coordinator {
                 group_cgroups.insert(unit_cgroup_path(unit));
             }
             let mut group_pids: BTreeSet<u32> = BTreeSet::new();
+            let mut group_scan_complete = true;
             for cgroup in &group_cgroups {
-                if let Ok(procs) = self.kernel.cgroup_procs(cgroup) {
-                    group_pids.extend(procs);
+                match self.kernel.cgroup_procs(cgroup) {
+                    Ok(procs) => group_pids.extend(procs),
+                    Err(_) => group_scan_complete = false,
                 }
             }
-            if let Ok(pids) = self.kernel.all_pids() {
-                for pid in pids {
-                    if let Some(cgroup) = self.kernel.process_cgroup(pid) {
-                        if group_cgroups.contains(&cgroup) {
-                            group_pids.insert(pid);
+            match self.kernel.all_pids() {
+                Ok(pids) => {
+                    for pid in pids {
+                        if let Some(cgroup) = self.kernel.process_cgroup(pid) {
+                            if group_cgroups.contains(&cgroup) {
+                                group_pids.insert(pid);
+                            }
                         }
                     }
                 }
+                Err(_) => group_scan_complete = false,
             }
             for pid in group_pids {
-                let Ok(fds) = self.kernel.process_fds(pid) else {
-                    continue;
+                let fds = match self.kernel.process_fds(pid) {
+                    Ok(fds) => fds,
+                    Err(_) => {
+                        group_scan_complete = false;
+                        continue;
+                    }
                 };
                 for fd in fds {
                     let Some(inode) = parse_socket_inode(&fd.target) else {
@@ -1264,18 +2138,62 @@ impl Coordinator {
                     let Some(socket) = sockets.iter().find(|item| item.inode == Some(inode)) else {
                         continue;
                     };
-                    let channel = ChannelRecord {
+                    live_channels.push(ChannelRecord {
                         kind: "group_socket".into(),
                         path: socket.path.clone(),
                         inode: Some(inode),
                         first_seen_ns: now,
-                    };
-                    if let Some(group) = self.record.group_mut(&group_id) {
-                        if group.add_channel(channel) {
-                            group.updated_at_ns = now;
-                            changed = true;
+                    });
+                }
+            }
+            if let Some(group) = self.record.group_mut(&group_id) {
+                // Keep the protected record bounded to channels that still
+                // exist. Ephemeral client connections disappear on their own;
+                // retaining them forever made long-lived groups serialize and
+                // prove tens of thousands of dead sockets at every save and
+                // stop. Remove a recorded channel only when every observation
+                // that could prove it closed succeeded: its inode is absent
+                // from the socket table, its path is absent, and the group
+                // descriptor scan completed. Items still present in the
+                // socket table or unverifiable this round stay recorded for
+                // closure evidence.
+                if group_scan_complete {
+                    let before = group.channels.len();
+                    group.channels.retain(|existing| {
+                        if existing.inode.is_none() {
+                            return true;
                         }
+                        let inode_present = existing
+                            .inode
+                            .map(|inode| sockets.iter().any(|socket| socket.inode == Some(inode)))
+                            .unwrap_or(false);
+                        let path_present = existing
+                            .path
+                            .as_deref()
+                            .map(|path| {
+                                sockets
+                                    .iter()
+                                    .any(|socket| socket.path.as_deref() == Some(path))
+                            })
+                            .unwrap_or(false);
+                        let still_live = live_channels.iter().any(|live| {
+                            live.kind == existing.kind
+                                && live.path == existing.path
+                                && live.inode == existing.inode
+                        });
+                        inode_present || path_present || still_live
+                    });
+                    if group.channels.len() != before {
+                        changed = true;
                     }
+                }
+                for channel in live_channels {
+                    if group.add_channel(channel) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    group.updated_at_ns = now;
                 }
             }
         }
@@ -1292,7 +2210,18 @@ impl Coordinator {
         relaunch_after_stop: bool,
         now: u64,
     ) -> Result<(), String> {
-        self.begin_stop_inner(origin, relaunch_after_stop, now, None)
+        self.begin_stop_with_anchor(origin, relaunch_after_stop, now, None, None)
+    }
+
+    fn begin_stop_with_anchor(
+        &mut self,
+        origin: StopOrigin,
+        relaunch_after_stop: bool,
+        now: u64,
+        recovery_group: Option<String>,
+        anchor: Option<SystemCloseAnchor>,
+    ) -> Result<(), String> {
+        self.begin_stop_inner(origin, relaunch_after_stop, now, recovery_group, anchor)
     }
 
     fn begin_stop_inner(
@@ -1301,6 +2230,7 @@ impl Coordinator {
         relaunch_after_stop: bool,
         now: u64,
         recovery_group: Option<String>,
+        anchor: Option<SystemCloseAnchor>,
     ) -> Result<(), String> {
         let recovery = recovery_group.is_some();
         let group_id = match recovery_group {
@@ -1341,7 +2271,64 @@ impl Coordinator {
         }
         let previous_record = self.record.clone();
         let previous_lifecycle = self.lifecycle;
-        let adopt_members = !recovery && group.phase == "starting";
+        let startup_reconciliation = self.lifecycle == Lifecycle::Reconcile;
+        let prior_stop = group.stop.clone();
+        let prior_recovery = group.recovery.clone();
+        let prior_stop_round = prior_stop
+            .as_ref()
+            .map(|stop| {
+                if has_possible_kill_request(stop.kill_round, &stop.kill_attempts) {
+                    stop.kill_round.max(1)
+                } else {
+                    stop.kill_round
+                }
+            })
+            .unwrap_or(0);
+        let prior_recovery_round = prior_recovery
+            .as_ref()
+            .map(|recovery| {
+                if has_possible_kill_request(recovery.kill_round, &recovery.kill_attempts) {
+                    recovery.kill_round.max(1)
+                } else {
+                    recovery.kill_round
+                }
+            })
+            .unwrap_or(0);
+        let prior_kill_round = prior_stop_round.max(prior_recovery_round);
+        let kill_already_dispatched = prior_kill_round > 0
+            || prior_stop
+                .as_ref()
+                .map(|stop| has_possible_kill_request(stop.kill_round, &stop.kill_attempts))
+                .unwrap_or(false)
+            || prior_recovery
+                .as_ref()
+                .map(|recovery| {
+                    has_possible_kill_request(recovery.kill_round, &recovery.kill_attempts)
+                })
+                .unwrap_or(false);
+        let allow_supervisor_first_close = !recovery
+            && !startup_reconciliation
+            && prior_stop.is_none()
+            && origin.allows_supervisor_first_close();
+        let prior_recovery_attempts = prior_recovery
+            .as_ref()
+            .map(|recovery| recovery.kill_attempts.clone())
+            .unwrap_or_default();
+        let timing = if let Some(prior) = &prior_stop {
+            if prior.timing.first_registered_at_ns > 0 {
+                prior.timing.clone()
+            } else {
+                legacy_stop_timing(&self.config, prior.accepted_at_ns)
+            }
+        } else {
+            build_stop_timing(
+                &self.config,
+                group.created_at_ns,
+                now,
+                &origin,
+                anchor.as_ref(),
+            )
+        };
         if recovery {
             // Recovery reconciliation is recorded independently: the original
             // request's stop verdict and reasons stay untouched.
@@ -1355,6 +2342,9 @@ impl Coordinator {
                     reasons: Vec::new(),
                     evidence: None,
                     updated_at_ns: now,
+                    kill_round: prior_recovery_round,
+                    timing: Some(timing.clone()),
+                    kill_attempts: prior_recovery_attempts,
                 });
                 entry.updated_at_ns = now;
             }
@@ -1383,6 +2373,7 @@ impl Coordinator {
                             caller_pid,
                             caller_uid,
                             caller_start_time,
+                            close_timing: _,
                         } => (
                             request_id.clone(),
                             reason.clone(),
@@ -1416,6 +2407,9 @@ impl Coordinator {
                         kill_window_ms: self.config.policy.kill_window_ms,
                         supervisor: self.config.supervisor_invocation.clone(),
                         result_reasons: Vec::new(),
+                        kill_round: 0,
+                        timing: timing.clone(),
+                        kill_attempts: Vec::new(),
                     }
                 }
             };
@@ -1426,6 +2420,7 @@ impl Coordinator {
                     caller_pid,
                     caller_uid,
                     caller_start_time,
+                    close_timing: _,
                 } => Some(RequestAudit {
                     request_id: request_id.clone(),
                     op: "StopGroup".into(),
@@ -1453,19 +2448,46 @@ impl Coordinator {
         self.record.phase = "stopping".into();
         self.record.current_group = Some(group_id.clone());
         self.launch = None;
-        let stop_deadline_ns = now.saturating_add(self.config.policy.stop_window_ms * 1_000_000);
         let quarantine_window_ms = self.config.policy.quarantine_deadline_window_ms();
-        let quarantine_deadline_ns =
-            now.saturating_add(quarantine_window_ms.saturating_mul(1_000_000));
+        let (stop_deadline_ns, quarantine_deadline_ns, effective_kill_deadline_ns) = if recovery {
+            // Recovery reconciliation gets a fresh evidence window so residue
+            // that has since cleared can settle, but it must never grant a
+            // new kill send budget for the already-registered stop.
+            (
+                now.saturating_add(window_ns(self.config.policy.stop_window_ms)),
+                now.saturating_add(window_ns(quarantine_window_ms)),
+                timing.effective_kill_deadline_ns,
+            )
+        } else {
+            (
+                timing.stop_deadline_ns,
+                timing
+                    .c_r5_deadline_ns
+                    .map(|deadline| deadline.min(timing.deployment_window_end_ns))
+                    .unwrap_or(timing.accounting_deadline_ns),
+                timing.effective_kill_deadline_ns,
+            )
+        };
+        let request_id = self
+            .record
+            .group(&group_id)
+            .and_then(|entry| entry.stop.as_ref())
+            .map(|stop| stop.request_id.clone())
+            .unwrap_or_default();
         self.stop = Some(StopState {
             group: group_id.clone(),
+            request_id: request_id.clone(),
             stop_deadline_ns,
             quarantine_deadline_ns,
+            effective_kill_deadline_ns,
+            timing: timing.clone(),
             quarantine_window_ms,
             stop_issued: false,
-            kill_issued: false,
+            allow_supervisor_first_close,
+            stopped_units: BTreeSet::new(),
+            kill_issued: kill_already_dispatched,
+            kill_round: prior_kill_round,
             substitution: false,
-            adopt_members,
             closure_proven: false,
             last_evidence_ns: None,
             relaunch_after_stop,
@@ -1488,10 +2510,15 @@ impl Coordinator {
             .unwrap_or_default();
         self.watchdog.arm(WatchdogJob {
             group: group_id,
+            request_id,
             members,
             stop_deadline_ns,
             quarantine_deadline_ns,
+            effective_kill_deadline_ns,
+            timing,
             quarantine_window_ms,
+            kill_dispatched: kill_already_dispatched,
+            kill_round: prior_kill_round,
             recovery,
         });
         Ok(())
@@ -1520,6 +2547,9 @@ impl Coordinator {
                         reasons: Vec::new(),
                         evidence: None,
                         updated_at_ns: now,
+                        kill_round: 0,
+                        timing: None,
+                        kill_attempts: Vec::new(),
                     });
                     recovery.status = "quarantined".into();
                     recovery.stage = "final".into();
@@ -1548,13 +2578,18 @@ impl Coordinator {
         let _ = self.save();
     }
 
-    fn adopt_active_members_for_stop(&mut self, group_id: &str, now: u64) -> bool {
-        let mut substitution = false;
+    fn adopt_active_members_for_stop(
+        &mut self,
+        group_id: &str,
+        units: &BTreeMap<String, Result<UnitState, String>>,
+        now: u64,
+    ) -> AdoptionOutcome {
+        let mut outcome = AdoptionOutcome::default();
         for unit in FIXED_UNITS {
-            let state = match self.systemd.show_unit(unit) {
-                Ok(state) => state,
-                Err(_) => {
-                    substitution = true;
+            let state = match units.get(unit) {
+                Some(Ok(state)) => state.clone(),
+                _ => {
+                    outcome.substitution = true;
                     continue;
                 }
             };
@@ -1577,22 +2612,35 @@ impl Coordinator {
                         || !state.control_group.is_empty()
                         || state.main_pid > 0)
                 {
-                    substitution = true;
+                    outcome.substitution = true;
                 }
                 continue;
             }
-            if !state.is_active() {
+            if state.is_terminated() {
                 continue;
             }
             let Some(invocation) = invocation else {
-                substitution = true;
+                if state.main_pid == 0
+                    && matches!(state.active_state.as_str(), "activating" | "reloading")
+                {
+                    outcome.pending.insert(unit.to_string());
+                } else {
+                    outcome.substitution = true;
+                }
                 continue;
             };
-            if !is_fixed_unit_cgroup(&state.control_group, unit)
-                || state.main_pid == 0
-                || !self.process_matches_member_env(state.main_pid, group_id, &invocation)
-            {
-                substitution = true;
+            if !is_fixed_unit_cgroup(&state.control_group, unit) {
+                outcome.substitution = true;
+                continue;
+            }
+            if state.main_pid == 0 {
+                outcome.pending.insert(unit.to_string());
+                continue;
+            }
+            if !self.process_matches_member_env(state.main_pid, group_id, &invocation) {
+                // Retry until the unit's exec has installed the group
+                // environment; never adopt or stop it on a mismatch.
+                outcome.pending.insert(unit.to_string());
                 continue;
             }
             let main_start_time = if state.main_pid > 0 {
@@ -1622,7 +2670,135 @@ impl Coordinator {
                 }
             }
         }
-        substitution
+        outcome
+    }
+
+    fn verify_and_stop_members(
+        &mut self,
+        stop: &mut StopState,
+        group: &GroupRecord,
+        units: &BTreeMap<String, Result<UnitState, String>>,
+        adoption_pending: &BTreeSet<String>,
+        now: u64,
+    ) {
+        let mut pending = !adoption_pending.is_empty();
+        let mut to_stop: Vec<String> = Vec::new();
+        for unit in FIXED_UNITS {
+            let member = group
+                .member(unit)
+                .cloned()
+                .unwrap_or_else(|| MemberRecord::new(unit));
+            match units.get(unit) {
+                Some(Ok(state)) => {
+                    let active = !state.is_terminated()
+                        || !state.control_group.is_empty()
+                        || state.main_pid > 0;
+                    if !member.started {
+                        if active {
+                            pending = true;
+                            self.record_group_note_once(
+                                &stop.group,
+                                format!("refusing to stop unrecorded active instance of {unit}"),
+                            );
+                        }
+                        continue;
+                    }
+                    let cgroup_paired = state.control_group.is_empty()
+                        || member.cgroup.as_deref() == Some(state.control_group.as_str());
+                    let paired = member.invocation.is_some()
+                        && member.invocation == state.invocation_id
+                        && cgroup_paired;
+                    if paired {
+                        if active && !stop.stopped_units.contains(unit) {
+                            to_stop.push((*unit).to_string());
+                        }
+                    } else if active {
+                        stop.substitution = true;
+                        self.record_group_note(
+                            &stop.group,
+                            format!(
+                                "refusing to stop {unit}: current invocation {:?} does not match recorded {:?}",
+                                state.invocation_id, member.invocation
+                            ),
+                        );
+                    }
+                }
+                Some(Err(error)) => {
+                    stop.substitution = true;
+                    self.record_group_note(
+                        &stop.group,
+                        format!("cannot verify {unit} before stopping: {error}"),
+                    );
+                }
+                None => {
+                    stop.substitution = true;
+                    self.record_group_note(
+                        &stop.group,
+                        format!(
+                            "cannot verify {unit} before stopping: systemd state was not captured"
+                        ),
+                    );
+                }
+            }
+        }
+        let mut issued_any = false;
+        let mut issued_at_ns = now;
+        if !to_stop.is_empty() {
+            issued_at_ns = self.now_ns();
+            let results = self.systemd.stop_units(&to_stop);
+            for (unit, result) in results {
+                match result {
+                    Ok(()) => {
+                        stop.stopped_units.insert(unit);
+                        issued_any = true;
+                    }
+                    Err(error) => {
+                        stop.substitution = true;
+                        pending = true;
+                        self.record_group_note(
+                            &stop.group,
+                            format!("cannot issue StopUnit for {unit}: {error}"),
+                        );
+                    }
+                }
+            }
+        }
+        if issued_any && stop.allow_supervisor_first_close {
+            let before = stop.timing.clone();
+            record_supervisor_first_close(&self.config, &mut stop.timing, issued_at_ns);
+            if stop.timing != before {
+                stop.effective_kill_deadline_ns = stop.timing.effective_kill_deadline_ns;
+                if let Some(c_r5_deadline_ns) = stop.timing.c_r5_deadline_ns {
+                    stop.quarantine_deadline_ns =
+                        c_r5_deadline_ns.min(stop.timing.deployment_window_end_ns);
+                }
+                self.sync_stop_timing(stop, issued_at_ns);
+                self.watchdog.update_timing(
+                    &stop.group,
+                    stop.timing.clone(),
+                    stop.effective_kill_deadline_ns,
+                    stop.quarantine_deadline_ns,
+                );
+            }
+        }
+        if !pending {
+            stop.stop_issued = true;
+            self.record_stop_stage(stop, "stop_issued", now);
+        }
+    }
+
+    fn sync_stop_timing(&mut self, stop: &StopState, now: u64) {
+        if let Some(entry) = self.record.group_mut(&stop.group) {
+            if stop.recovery {
+                if let Some(recovery) = entry.recovery.as_mut() {
+                    recovery.timing = Some(stop.timing.clone());
+                    recovery.updated_at_ns = now;
+                }
+            } else if let Some(record) = entry.stop.as_mut() {
+                record.timing = stop.timing.clone();
+            }
+            entry.updated_at_ns = now;
+        }
     }
 
     fn quarantine_deadline_passed(&self, stop: &StopState, now: u64) -> bool {
@@ -1680,54 +2856,70 @@ impl Coordinator {
         let Some(mut stop) = self.stop.clone() else {
             return;
         };
-        let Some(group) = self.record.group(&stop.group).cloned() else {
+        let Some(mut group) = self.record.group(&stop.group).cloned() else {
             self.lifecycle = Lifecycle::Stopped;
             return;
         };
+        self.drain_watchdog_attempts(&stop.group, stop.recovery);
+        self.sync_stop_kill_round(&mut stop);
         let mut now = self.now_ns();
-        if self.quarantine_deadline_passed(&stop, now) {
+        if stop.stop_issued && self.quarantine_deadline_passed(&stop, now) {
             self.finish_quarantine(&stop, group);
             return;
         }
-        if stop.adopt_members {
-            if self.adopt_active_members_for_stop(&stop.group, now) {
+        // Verify and stop the fixed members before collecting job, cgroup or
+        // closure evidence. Adoption and verification share one batched unit
+        // read, and the group record is re-read after adoption so a member
+        // adopted on this tick is stopped on this tick instead of the next.
+        let mut prefetched_units = None;
+        let mut adoption_pending: BTreeSet<String> = BTreeSet::new();
+        if !stop.stop_issued {
+            let unit_names: Vec<String> =
+                FIXED_UNITS.iter().map(|unit| (*unit).to_string()).collect();
+            let units = forensics::capture_unit_states(self.systemd.as_ref(), &unit_names);
+            now = self.now_ns();
+            let adoption = self.adopt_active_members_for_stop(&stop.group, &units, now);
+            adoption_pending = adoption.pending;
+            if adoption.substitution {
                 stop.substitution = true;
+            }
+            if let Some(fresh) = self.record.group(&stop.group).cloned() {
+                group = fresh;
+            }
+            self.verify_and_stop_members(&mut stop, &group, &units, &adoption_pending, now);
+            self.stop = Some(stop.clone());
+            let members = group.members.clone();
+            self.watchdog.update_members(&stop.group, members);
+            if let Err(error) = self.save_stop_progress(&stop) {
+                eprintln!("luwe-audio-supervisor: cannot persist stop issuance: {error}");
             }
             now = self.now_ns();
             if self.quarantine_deadline_passed(&stop, now) {
                 self.finish_quarantine(&stop, group);
                 return;
             }
-            stop.adopt_members = false;
-            if let Some(entry) = self.stop.as_mut() {
-                entry.adopt_members = false;
-                if stop.substitution {
-                    entry.substitution = true;
-                }
-            }
-            let members = self
-                .record
-                .group(&stop.group)
-                .map(|entry| entry.members.clone())
-                .unwrap_or_default();
-            self.watchdog.update_members(&stop.group, members);
-            let _ = self.save();
-        }
-        now = self.now_ns();
-        if self.quarantine_deadline_passed(&stop, now) {
-            self.finish_quarantine(&stop, group);
-            return;
+            prefetched_units = Some(units);
         }
         // One set of manager reads drives stop issuance, member verification
         // and the closure decision; the closure-only facts (ALSA, sockets,
         // descriptor holders and journal history for unstarted members) are
         // added on the deciding tick and reused for the evidence files.
-        let mut base = match forensics::capture_stop_state(
-            &self.config,
-            self.kernel.as_ref(),
-            self.systemd.as_ref(),
-            Some(&group),
-        ) {
+        let snapshot = match prefetched_units.as_ref() {
+            Some(units) => forensics::capture_stop_state_with_units(
+                &self.config,
+                self.kernel.as_ref(),
+                self.systemd.as_ref(),
+                Some(&group),
+                units,
+            ),
+            None => forensics::capture_stop_state(
+                &self.config,
+                self.kernel.as_ref(),
+                self.systemd.as_ref(),
+                Some(&group),
+            ),
+        };
+        let mut base = match snapshot {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 let mut reasons = vec![format!("cannot observe stop state: {error}")];
@@ -1745,76 +2937,6 @@ impl Coordinator {
         if self.quarantine_deadline_passed(&stop, now) {
             self.finish_quarantine_with_snapshot(&stop, group, base);
             return;
-        }
-        if !stop.stop_issued {
-            for unit in FIXED_UNITS {
-                let member = group
-                    .member(unit)
-                    .cloned()
-                    .unwrap_or_else(|| MemberRecord::new(unit));
-                match base.units.get(unit) {
-                    Some(Ok(state)) => {
-                        let active = !state.is_terminated()
-                            || !state.control_group.is_empty()
-                            || state.main_pid > 0;
-                        if !member.started {
-                            if active {
-                                stop.substitution = true;
-                                self.record_group_note(
-                                    &stop.group,
-                                    format!(
-                                        "refusing to stop unrecorded active instance of {unit}"
-                                    ),
-                                );
-                            }
-                            continue;
-                        }
-                        let cgroup_paired = state.control_group.is_empty()
-                            || member.cgroup.as_deref() == Some(state.control_group.as_str());
-                        let paired = member.invocation.is_some()
-                            && member.invocation == state.invocation_id
-                            && cgroup_paired;
-                        if paired {
-                            if active {
-                                let _ = self.systemd.stop_unit(unit);
-                            }
-                        } else if active {
-                            stop.substitution = true;
-                            self.record_group_note(
-                                &stop.group,
-                                format!(
-                                    "refusing to stop {unit}: current invocation {:?} does not match recorded {:?}",
-                                    state.invocation_id, member.invocation
-                                ),
-                            );
-                        }
-                    }
-                    Some(Err(error)) => {
-                        stop.substitution = true;
-                        self.record_group_note(
-                            &stop.group,
-                            format!("cannot verify {unit} before stopping: {error}"),
-                        );
-                    }
-                    None => {
-                        stop.substitution = true;
-                        self.record_group_note(
-                            &stop.group,
-                            format!("cannot verify {unit} before stopping: systemd state was not captured"),
-                        );
-                    }
-                }
-            }
-            stop.stop_issued = true;
-            now = self.now_ns();
-            if self.quarantine_deadline_passed(&stop, now) {
-                self.finish_quarantine_with_snapshot(&stop, group, base);
-                return;
-            }
-            self.record_stop_stage(&stop, "stop_issued", now);
-            if let Err(error) = self.save() {
-                eprintln!("luwe-audio-supervisor: cannot persist stop stage: {error}");
-            }
         }
         let mut all_stopped = base.jobs.is_ok();
         let mut stop_reasons = Vec::new();
@@ -1925,7 +3047,9 @@ impl Coordinator {
                     }
                 }
             } else if state.is_active() {
-                stop.substitution = true;
+                if !adoption_pending.contains(unit) {
+                    stop.substitution = true;
+                }
                 stop_reasons.push(format!(
                     "unrecorded active instance of {unit} cannot be safely stopped"
                 ));
@@ -2047,35 +3171,68 @@ impl Coordinator {
                     }
                 }
             }
-        } else if now >= stop.stop_deadline_ns && !stop.kill_issued {
+        } else if now >= stop.stop_deadline_ns && !stop.kill_issued && stop.kill_round == 0 {
             let mut kill_issued_now = false;
             if self.watchdog.try_claim_kill() {
-                let extra = kill_verified_members(
+                let round = stop.kill_round.saturating_add(1);
+                let journal = KillJournal {
+                    store: &self.store,
+                    config: &self.config,
+                    write_lock: &self.write_lock,
+                };
+                if let Err(error) = journal.persist_round(&stop.group, stop.recovery, round, now) {
+                    let reason = format!("cannot persist kill round intent: {error}");
+                    self.watchdog.complete_kill(vec![reason], Vec::new());
+                    stop.kill_issued = true;
+                    if let Err(error) = self.save_stop_progress(&stop) {
+                        eprintln!(
+                            "luwe-audio-supervisor: cannot persist failed kill round: {error}"
+                        );
+                    }
+                    self.stop = Some(stop);
+                    return;
+                }
+                let _ = self.watchdog.mark_kill_dispatched(round);
+                let (extra, attempts) = kill_verified_members(
                     self.kernel.as_ref(),
                     self.systemd.as_ref(),
-                    &group.members,
+                    &journal,
+                    &KillRound {
+                        group_id: &stop.group,
+                        recovery: stop.recovery,
+                        members: &group.members,
+                        timing: &stop.timing,
+                        request_id: &stop.request_id,
+                        effective_kill_deadline_ns: stop.effective_kill_deadline_ns,
+                        round,
+                        sampled_now: now,
+                    },
                 );
-                self.watchdog.complete_kill(extra);
+                self.record_kill_attempts_now(&stop.group, stop.recovery, attempts.clone());
+                self.watchdog.complete_kill(extra, attempts);
+                stop.kill_round = round;
                 kill_issued_now = true;
             } else if self.watchdog.wait_kill_done(Duration::from_millis(1_000)) {
+                stop.kill_round = stop.kill_round.max(1);
                 kill_issued_now = true;
             }
             if kill_issued_now {
                 stop.kill_issued = true;
                 now = self.now_ns();
                 if self.quarantine_deadline_passed(&stop, now) {
+                    self.drain_watchdog_attempts(&stop.group, stop.recovery);
                     self.finish_quarantine_with_snapshot(&stop, group, base);
                     return;
                 }
                 self.record_stop_stage(&stop, "kill_issued", now);
-                if let Err(error) = self.save() {
+                if let Err(error) = self.save_stop_progress(&stop) {
                     eprintln!("luwe-audio-supervisor: cannot persist kill stage: {error}");
                 }
             }
         }
-
         now = self.now_ns();
         if expired || self.quarantine_deadline_passed(&stop, now) {
+            self.drain_watchdog_attempts(&stop.group, stop.recovery);
             stop_reasons.extend(self.watchdog.take_reasons());
             self.finalize_stop(&stop, group, stop_reasons);
             return;
@@ -2089,6 +3246,7 @@ impl Coordinator {
         reasons: &[String],
         refs: Option<&EvidenceRefs>,
     ) {
+        self.drain_watchdog_attempts(&stop.group, stop.recovery);
         let now = self.now_ns();
         let mut reasons = reasons.to_vec();
         reasons.sort();
@@ -2107,6 +3265,9 @@ impl Coordinator {
                     reasons: Vec::new(),
                     evidence: None,
                     updated_at_ns: now,
+                    kill_round: 0,
+                    timing: None,
+                    kill_attempts: Vec::new(),
                 });
                 recovery.status = "quarantined".into();
                 recovery.stage = "final".into();
@@ -2154,6 +3315,7 @@ impl Coordinator {
         mut reasons: Vec<String>,
         reusable_snapshot: Option<forensics::SystemSnapshot>,
     ) {
+        self.drain_watchdog_attempts(&stop.group, stop.recovery);
         let deadline_reason = quarantine_deadline_reason(stop.quarantine_window_ms);
         let evidence_reason = evidence_capture_timeout_reason();
         let mark_expired = |reasons: &mut Vec<String>, closure_proven: bool| {
@@ -2173,12 +3335,16 @@ impl Coordinator {
         // call or watchdog cancellation can delay it.
         if !reasons.is_empty() {
             self.persist_quarantined(stop, &reasons, None);
-            self.watchdog.finish();
+            if stop.closure_proven {
+                self.watchdog.finish();
+            }
         }
         if let Err(error) = launch::remove_launch_env(&self.config) {
             reasons.push(format!("cannot seal the member start gate: {error}"));
             self.persist_quarantined(stop, &reasons, None);
-            self.watchdog.finish();
+            if stop.closure_proven {
+                self.watchdog.finish();
+            }
         }
         let diag_candidate = launch::random_hex_16()
             .unwrap_or_else(|_| "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_string());
@@ -2254,6 +3420,9 @@ impl Coordinator {
                         reasons: Vec::new(),
                         evidence: None,
                         updated_at_ns: now,
+                        kill_round: 0,
+                        timing: None,
+                        kill_attempts: Vec::new(),
                     });
                     recovery.status = "completed".into();
                     recovery.stage = "final".into();
@@ -2291,7 +3460,9 @@ impl Coordinator {
             }
         } else {
             self.persist_quarantined(stop, &reasons, refs.as_ref());
-            self.watchdog.finish();
+            if stop.closure_proven {
+                self.watchdog.finish();
+            }
             self.stop = None;
         }
     }
@@ -2585,11 +3756,16 @@ impl Coordinator {
     }
 
     fn handle_stop_group(&mut self, request: &Request, caller: &Caller, now: u64) -> Vec<u8> {
+        let _ = now;
+        // Registration timing starts when this authenticated request is
+        // actually registered, not before credential and generation checks.
+        let now = self.now_ns();
         let Request::StopGroup {
             id,
             boot,
             group,
             reason,
+            close_timing,
         } = request
         else {
             unreachable!("caller matched StopGroup");
@@ -2621,6 +3797,7 @@ impl Coordinator {
                 && recorded_group == *group
                 && stop.reason == reason.as_str()
                 && *boot == self.config.boot_id
+                && close_timing_matches(&stop.timing, *close_timing)
             {
                 self.audit(
                     request,
@@ -2692,6 +3869,7 @@ impl Coordinator {
             caller_pid: caller.pid,
             caller_uid: caller.uid,
             caller_start_time: caller.start_time,
+            close_timing: *close_timing,
         };
         if let Err(error) = self.begin_stop(origin, false, now) {
             self.audit(
@@ -2892,12 +4070,117 @@ impl Coordinator {
     }
 
     fn save(&mut self) -> Result<(), String> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let write_lock = self.write_lock.clone();
+        let _guard = write_lock.lock().unwrap_or_else(|error| error.into_inner());
+        // The watchdog may have already persisted the terminal quarantine
+        // verdict from its own snapshot while this coordinator still holds
+        // the older stopping state in memory. Never let a later audit,
+        // conflict, replacement note or progress write roll that terminal
+        // verdict back to a non-quarantined state.
+        if self.watchdog.is_expired() && self.record.phase != "quarantined" {
+            return Ok(());
+        }
+        self.merge_persisted_kill_attempts();
         self.record.updated_at_ns = self.now_ns();
         self.store.save(&self.record)
+    }
+
+    /// Persist stop progress under the same write lock the watchdog uses for
+    /// its terminal verdict. Once the watchdog has expired this stop, only
+    /// terminal or evidence writes may touch the record; a late StopUnit
+    /// return must never roll a persisted quarantine back to stopping.
+    fn save_stop_progress(&mut self, stop: &StopState) -> Result<(), String> {
+        let write_lock = self.write_lock.clone();
+        let _guard = write_lock.lock().unwrap_or_else(|error| error.into_inner());
+        let now = self.now_ns();
+        if self.watchdog.is_expired() || self.quarantine_deadline_passed(stop, now) {
+            return Ok(());
+        }
+        self.merge_persisted_kill_attempts();
+        self.record.updated_at_ns = now;
+        self.store.save(&self.record)
+    }
+
+    fn record_kill_attempts_now(
+        &mut self,
+        group: &str,
+        recovery: bool,
+        attempts: Vec<KillAttemptRecord>,
+    ) {
+        let now = self.now_ns();
+        let supervisor = self.config.supervisor_invocation.clone();
+        if let Some(entry) = self.record.group_mut(group) {
+            append_attempts_to_group(entry, recovery, &attempts, &supervisor, now);
+        }
+    }
+
+    fn drain_watchdog_attempts(&mut self, group: &str, recovery: bool) {
+        let attempts = self.watchdog.take_kill_attempts();
+        if attempts.is_empty() {
+            return;
+        }
+        self.record_kill_attempts_now(group, recovery, attempts);
+    }
+
+    fn sync_stop_kill_round(&self, stop: &mut StopState) {
+        let round = self
+            .record
+            .group(&stop.group)
+            .map(|entry| {
+                let stop_round = entry.stop.as_ref().map(|stop| stop.kill_round).unwrap_or(0);
+                let recovery_round = entry
+                    .recovery
+                    .as_ref()
+                    .map(|recovery| recovery.kill_round)
+                    .unwrap_or(0);
+                stop_round.max(recovery_round)
+            })
+            .unwrap_or(0);
+        if round > stop.kill_round {
+            stop.kill_round = round;
+        }
+    }
+
+    fn merge_persisted_kill_attempts(&mut self) {
+        let now = self.now_ns();
+        let Ok(loaded) = self.store.load(&self.config.supervisor_invocation, now) else {
+            return;
+        };
+        if loaded.corrupt || loaded.other_boot {
+            return;
+        }
+        for disk_group in &loaded.record.groups {
+            let stop_attempts = disk_group
+                .stop
+                .as_ref()
+                .map(|stop| stop.kill_attempts.clone())
+                .unwrap_or_default();
+            let recovery_attempts = disk_group
+                .recovery
+                .as_ref()
+                .map(|recovery| recovery.kill_attempts.clone())
+                .unwrap_or_default();
+            let stop_round = disk_group
+                .stop
+                .as_ref()
+                .map(|stop| stop.kill_round)
+                .unwrap_or(0);
+            let recovery_round = disk_group
+                .recovery
+                .as_ref()
+                .map(|recovery| recovery.kill_round)
+                .unwrap_or(0);
+            if let Some(entry) = self.record.group_mut(&disk_group.group) {
+                if let Some(stop) = entry.stop.as_mut() {
+                    stop.kill_round = stop.kill_round.max(stop_round);
+                    merge_kill_attempts(&mut stop.kill_attempts, &stop_attempts);
+                }
+                if let Some(recovery) = entry.recovery.as_mut() {
+                    recovery.kill_round = recovery.kill_round.max(recovery_round);
+                    merge_kill_attempts(&mut recovery.kill_attempts, &recovery_attempts);
+                }
+            }
+        }
     }
 
     fn process_matches_member_env(&self, pid: u32, group: &str, invocation: &str) -> bool {

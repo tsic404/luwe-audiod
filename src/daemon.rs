@@ -25,7 +25,8 @@ use crate::ipc::{
     SoPeerCredAuthenticator,
 };
 use crate::supervisor::{
-    StopBudget, StopEvent, StopReason, SupervisorClient, SupervisorConfig, SUPERVISOR_STOP_BUDGET,
+    close_timing_for_issue, monotonic_now_ns, StopBudget, StopEvent, StopReason, SupervisorClient,
+    SupervisorConfig, SUPERVISOR_STOP_BUDGET,
 };
 
 pub const DEFAULT_CONTROL_SOCKET: &str = "/run/luwe-audiod/control.sock";
@@ -93,10 +94,17 @@ impl SystemSupervisor {
             if event.is_some() {
                 return;
             }
+            let close_timing = monotonic_now_ns().map(|issued_at_ns| {
+                close_timing_for_issue(
+                    issued_at_ns,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+            });
             *event = Some(StopEvent {
                 reason: reason.clone(),
                 stop_reason,
                 deadline,
+                close_timing,
             });
             self.stop_handler.lock().unwrap().take()
         };
@@ -746,7 +754,7 @@ pub async fn run_servers_with_supervisor(
         let mut receipt = None;
         let mut stop_request_id = None;
         if let Some(client) = &servers.supervisor_client {
-            match client.prepare_stop_within(event.stop_reason, &budget) {
+            match client.prepare_stop_with_timing(event.stop_reason, &budget, event.close_timing) {
                 Ok(request) => stop_request_id = Some(request.request_id),
                 Err(_) => stop_request_id = client.stop_request_id_within(&budget),
             }

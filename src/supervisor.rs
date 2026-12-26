@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::{json, Map as JsonMap, Value as Json};
 
 use crate::identity::{current_process_ref, process_start_time, PeerIdentity};
@@ -56,6 +57,40 @@ pub const STOP_GROUP_WINDOW: Duration = Duration::from_millis(200);
 pub const SUPERVISOR_STOP_BUDGET: Duration = Duration::from_millis(500);
 
 const MAX_SUPERVISOR_PATH_BYTES: usize = 107;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CloseTiming {
+    pub issued_at_ns: u64,
+    pub deadline_ns: u64,
+}
+
+pub fn monotonic_now_ns() -> Option<u64> {
+    let mut value = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: value is a valid writable timespec and CLOCK_MONOTONIC is a
+    // constant clock identifier.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut value) };
+    if rc != 0 || value.tv_sec < 0 || value.tv_nsec < 0 {
+        return None;
+    }
+    let seconds = (value.tv_sec as u64).checked_mul(1_000_000_000)?;
+    seconds.checked_add(value.tv_nsec as u64)
+}
+
+pub fn close_timing_for_issue(issued_at_ns: u64, budget: Duration) -> CloseTiming {
+    let capped = budget.min(SUPERVISOR_STOP_BUDGET);
+    let budget_ns = capped.as_nanos().min(u64::MAX as u128) as u64;
+    CloseTiming {
+        issued_at_ns,
+        deadline_ns: issued_at_ns.saturating_add(budget_ns),
+    }
+}
+
+pub fn issue_close_timing(budget: Duration) -> Option<CloseTiming> {
+    monotonic_now_ns().map(|issued_at_ns| close_timing_for_issue(issued_at_ns, budget))
+}
 
 /// One deadline threaded through the whole C-R5 stop path. Every step takes
 /// its remaining time from this object instead of computing a fresh deadline,
@@ -113,6 +148,7 @@ pub struct StopEvent {
     pub reason: String,
     pub stop_reason: StopReason,
     pub deadline: Instant,
+    pub close_timing: Option<CloseTiming>,
 }
 
 impl StopReason {
@@ -238,6 +274,7 @@ pub struct StopGroupRequest {
     pub boot: String,
     pub group: String,
     pub reason: StopReason,
+    pub close_timing: Option<CloseTiming>,
 }
 
 /// Deployment-provided binding for the private supervisor endpoint. `group` is
@@ -331,6 +368,7 @@ impl SupervisorConfig {
 struct StopHandshake {
     request_id: String,
     reason: StopReason,
+    close_timing: Option<CloseTiming>,
     receipt: Option<StopGroupReceipt>,
 }
 
@@ -677,6 +715,28 @@ impl SupervisorClient {
         reason: StopReason,
         deadline: Instant,
     ) -> Result<StopGroupRequest, ProtocolError> {
+        let close_timing = issue_close_timing(deadline.saturating_duration_since(Instant::now()));
+        self.prepare_stop_inner(reason, deadline, close_timing)
+    }
+
+    /// Installs the stop handshake with the close timing captured when the
+    /// authoritative close was issued. Retries and replays keep that original
+    /// timing instead of recalculating it at send time.
+    pub fn prepare_stop_with_timing(
+        &self,
+        reason: StopReason,
+        budget: &StopBudget,
+        close_timing: Option<CloseTiming>,
+    ) -> Result<StopGroupRequest, ProtocolError> {
+        self.prepare_stop_inner(reason, budget.deadline(), close_timing)
+    }
+
+    fn prepare_stop_inner(
+        &self,
+        reason: StopReason,
+        deadline: Instant,
+        close_timing: Option<CloseTiming>,
+    ) -> Result<StopGroupRequest, ProtocolError> {
         let Some(mut state) = self.lock_client_until(deadline) else {
             return Err(unavailable(
                 "supervisor client lock deadline expired while preparing StopGroup",
@@ -694,6 +754,7 @@ impl SupervisorClient {
                 state.stop = Some(StopHandshake {
                     request_id: random_hex(16),
                     reason,
+                    close_timing,
                     receipt: None,
                 });
             }
@@ -704,6 +765,7 @@ impl SupervisorClient {
             boot: self.config.boot_id.clone(),
             group: self.config.group.clone(),
             reason: handshake.reason,
+            close_timing: handshake.close_timing,
         })
     }
 
@@ -712,7 +774,7 @@ impl SupervisorClient {
         reason: StopReason,
         budget: &StopBudget,
     ) -> Result<StopGroupRequest, ProtocolError> {
-        self.prepare_stop_until(reason, budget.deadline())
+        self.prepare_stop_with_timing(reason, budget, issue_close_timing(budget.remaining()))
     }
 
     fn verify_own_identity(&self) -> Result<(), ProtocolError> {
@@ -833,10 +895,12 @@ impl SupervisorClient {
                 "supervisor client lock deadline expired before StopGroup",
             ));
         };
-        let (request_id, original_reason, cached_receipt) = match state.stop.as_ref() {
+        let (request_id, original_reason, close_timing, cached_receipt) = match state.stop.as_ref()
+        {
             Some(handshake) => (
                 handshake.request_id.clone(),
                 handshake.reason,
+                handshake.close_timing,
                 handshake.receipt.clone(),
             ),
             None => {
@@ -852,15 +916,22 @@ impl SupervisorClient {
             state.last_stop_error = Some(error.clone());
             return Err(error);
         }
-        let payload = serde_json::to_vec(&json!({
+        let mut body = json!({
             "v": SUPERVISOR_PROTOCOL_VERSION,
             "op": OP_STOP_GROUP,
             "id": request_id,
             "boot": self.config.boot_id,
             "group": self.config.group,
             "reason": original_reason.as_str(),
-        }))
-        .map_err(|_| unavailable("failed to serialize StopGroup"))?;
+        });
+        if let Some(timing) = close_timing {
+            body["close_timing"] = json!({
+                "issued_at_ns": timing.issued_at_ns,
+                "deadline_ns": timing.deadline_ns,
+            });
+        }
+        let payload =
+            serde_json::to_vec(&body).map_err(|_| unavailable("failed to serialize StopGroup"))?;
         let mut attempts = 0;
         loop {
             attempts += 1;
