@@ -324,6 +324,29 @@ pub fn stop_request(id: &str, boot: &str, group: &str, reason: &str) -> Vec<u8> 
     .expect("serialize StopGroup")
 }
 
+pub fn stop_request_with_close_timing(
+    id: &str,
+    boot: &str,
+    group: &str,
+    reason: &str,
+    issued_at_ns: u64,
+    deadline_ns: u64,
+) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "v": 1,
+        "op": "StopGroup",
+        "id": id,
+        "boot": boot,
+        "group": group,
+        "reason": reason,
+        "close_timing": {
+            "issued_at_ns": issued_at_ns,
+            "deadline_ns": deadline_ns,
+        },
+    }))
+    .expect("serialize StopGroup with close timing")
+}
+
 pub fn admission_request(id: &str, boot: &str, group: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "v": 1,

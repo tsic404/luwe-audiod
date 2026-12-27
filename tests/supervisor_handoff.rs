@@ -26,7 +26,8 @@ use luwe_audiod::protocol::{
     ERR_UNAUTHENTICATED,
 };
 use luwe_audiod::supervisor::{
-    read_boot_id, StopReason, SupervisorClient, SupervisorConfig, SUPERVISOR_STOP_BUDGET,
+    monotonic_now_ns, read_boot_id, CloseTiming, StopBudget, StopReason, SupervisorClient,
+    SupervisorConfig, SUPERVISOR_STOP_BUDGET,
 };
 use serde_json::{json, Value as Json};
 
@@ -394,6 +395,18 @@ fn stop_group_accepts_and_replays_cached_receipt_without_second_request() {
     assert_eq!(stop_requests[0]["v"], 1);
     assert_eq!(stop_requests[0]["reason"], "graph_failed");
     assert_eq!(stop_requests[0]["group"], GROUP);
+    let timing = &stop_requests[0]["close_timing"];
+    let issued_at_ns = timing["issued_at_ns"]
+        .as_u64()
+        .expect("StopGroup must carry close_timing.issued_at_ns");
+    let deadline_ns = timing["deadline_ns"]
+        .as_u64()
+        .expect("StopGroup must carry close_timing.deadline_ns");
+    assert!(deadline_ns >= issued_at_ns);
+    assert!(
+        deadline_ns - issued_at_ns <= 500_000_000,
+        "close timing must not exceed the frozen C-R5 500 ms window"
+    );
     let conflict = client
         .stop_group(StopReason::AuthorityLost)
         .expect_err("a changed reason on the bound request is a conflict");
@@ -405,6 +418,37 @@ fn stop_group_accepts_and_replays_cached_receipt_without_second_request() {
         client.stop_request_id().as_deref(),
         Some(first.request_id.as_str()),
         "the conflict must not rebind the stop handshake to a new reason"
+    );
+}
+
+#[test]
+fn stop_group_preserves_the_close_timing_captured_at_issue() {
+    let temp = TempRoot::new("sup-close-timing");
+    let path = temp.path().join("supervisor.sock");
+    let fixture = FixtureSupervisor::start(&path, Box::new(default_responder));
+    let client = SupervisorClient::new(supervisor_config(&path, GROUP));
+    let budget = StopBudget::for_window(SUPERVISOR_STOP_BUDGET);
+    let timing = CloseTiming {
+        issued_at_ns: 123_456_789,
+        deadline_ns: 123_456_789 + 450_000_000,
+    };
+    client
+        .prepare_stop_with_timing(StopReason::GraphFailed, &budget, Some(timing))
+        .expect("prepare stop with close timing");
+    client.send_prepared_stop().expect("send prepared stop");
+    let stop_requests = fixture
+        .requests()
+        .into_iter()
+        .filter(|request| request["op"] == "StopGroup")
+        .collect::<Vec<_>>();
+    assert_eq!(stop_requests.len(), 1);
+    assert_eq!(
+        stop_requests[0]["close_timing"]["issued_at_ns"],
+        timing.issued_at_ns
+    );
+    assert_eq!(
+        stop_requests[0]["close_timing"]["deadline_ns"],
+        timing.deadline_ns
     );
 }
 
@@ -1128,8 +1172,10 @@ fn restart_seals_two_live_streams_before_stop_group_request() {
         .set_restart_failure(Some("graph final readback lag"));
 
     let started = Instant::now();
+    let before_close_ns = monotonic_now_ns();
     let records = authority.authority.restart_service();
     let elapsed = started.elapsed();
+    let after_restart_ns = monotonic_now_ns();
     assert!(
         elapsed < Duration::from_millis(800),
         "restart with two live streams and supervisor must stay bounded, took {elapsed:?}"
@@ -1147,6 +1193,23 @@ fn restart_seals_two_live_streams_before_stop_group_request() {
     let stop_id = stop_group_request_id(&stop_requests[0]);
     assert_eq!(stop_requests[0]["reason"], "graph_failed");
     assert_eq!(stop_requests[0]["group"], GROUP);
+    let issued_at_ns = stop_requests[0]["close_timing"]["issued_at_ns"]
+        .as_u64()
+        .expect("fault-group StopGroup must carry close_timing.issued_at_ns");
+    let deadline_ns = stop_requests[0]["close_timing"]["deadline_ns"]
+        .as_u64()
+        .expect("fault-group StopGroup must carry close_timing.deadline_ns");
+    assert_eq!(
+        deadline_ns - issued_at_ns,
+        500_000_000,
+        "audiod must report issued_at + 500 ms without recalculating on send"
+    );
+    if let (Some(before), Some(after)) = (before_close_ns, after_restart_ns) {
+        assert!(
+            issued_at_ns >= before && issued_at_ns <= after,
+            "close timing must be captured when the close was issued"
+        );
+    }
     assert_eq!(
         *admission_open_at_stop.lock().unwrap(),
         Some(false),

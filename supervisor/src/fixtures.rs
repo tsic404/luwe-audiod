@@ -390,6 +390,7 @@ pub fn active_unit(unit: &str, invocation: &str, main_pid: u32, cgroup: &str) ->
         n_restarts: 0,
         exec_main_start_monotonic: 1_000,
         active_enter_monotonic: 1_100,
+        exec_main_exit_monotonic: 0,
     }
 }
 
@@ -405,6 +406,7 @@ pub fn inactive_unit(unit: &str) -> UnitState {
         n_restarts: 0,
         exec_main_start_monotonic: 0,
         active_enter_monotonic: 0,
+        exec_main_exit_monotonic: 0,
     }
 }
 

@@ -55,12 +55,13 @@ The built-in policy is:
 | --- | --- | --- |
 | `stop_window_ms` | `1000` | `1..=5000` |
 | `kill_window_ms` | `500` | `1..=2000` |
-| `quarantine_window_ms` | `500` | `1..=500` (C-R5 bound; config cannot make it later) |
+| `quarantine_window_ms` | `500` | `1..=500` (C-R5 window measured from the authoritative close; config cannot make it later) |
 | `launch_window_ms` | `3000` | `1..=30000` |
 | `tick_interval_ms` | `50` | `1..=1000` |
 | `monitor_interval_ms` | `250` | `1..=2000` |
 | `external_substitute_units` | `pipewire.service`, `pipewire.socket`, `pipewire-pulse.service`, `pipewire-pulse.socket`, `wireplumber.service`, `wireplumber.socket` | non-empty; may not name a fixed unit |
 | `cold_start_journal_check` | `true` | must remain `true` |
+| `kill_disposition.disposition_path` | `null` | absolute path; authoritative evidence that old `KillUnit` requests no longer threaten a same-name instance |
 
 `/etc/luwe/audio-supervisor.json` is optional. When present it must be a
 regular file owned by root and must not be group- or world-writable. All
@@ -92,6 +93,9 @@ fields are optional; omitted fields keep the defaults.
   "device_confirmation": {
     "require_authority_confirmation": false,
     "confirmation_path": null
+  },
+  "kill_disposition": {
+    "disposition_path": null
   }
 }
 ```
@@ -116,6 +120,51 @@ Window behavior:
   `quarantined`, starts nothing and returns `ERR_AUTHORITY_UNAVAILABLE`
   instead of `accepted` (an already accepted request id still replays as
   accepted).
+- `StopGroup` may carry `close_timing: {issued_at_ns, deadline_ns}` in
+  `CLOCK_MONOTONIC` nanoseconds. `audiod` captures `issued_at_ns` when it
+  issues the round's close and sets `deadline_ns` to that instant plus `500 ms`
+  or the applicable shorter platform hard deadline, whichever is earlier. It
+  does not recalculate the fields when the request is retried or replayed.
+  The supervisor trusts the values only for an authenticated current-instance
+  request bound to the same boot, group and audiod invocation, with
+  `issued_at_ns` between group creation and stop registration and
+  `deadline_ns` between `issued_at_ns` and `issued_at_ns + 500 ms` (or the
+  supervisor's verified shorter hard deadline), never later. A missing,
+  malformed or out-of-range field is recorded as missing/invalid/rejected and
+  never authorizes a kill; an out-of-range report is rejected rather than
+  clamped into an accepted value. It does not reject the takeover or normal
+  stop.
+  Same request id and parameters return the original receipt and never update
+  the recorded timing; changed parameters are `conflict`.
+- The deployment kill window ends at first stop registration plus the
+  declared stop and kill phases. The C-R5 deadline (`c_r5_deadline_ns`) is the
+  authoritative close time plus `500 ms` or the applicable shorter hard
+  deadline; it is recorded independently and never clipped by the deployment
+  window. The effective kill deadline (`effective_kill_deadline_ns`) is the
+  earlier of the deployment window end and that C-R5 deadline; the boundary
+  itself is expired. Unknown C-R5 values stay missing; the separate
+  registration-based conservative `accounting_deadline_ns` is only a fallback
+  accounting bound and never masquerades as an authoritative close time. The
+  values are persisted per boot and group and are never extended by later or
+  missing evidence, or reset by member replacement, short writes, reconnects
+  or supervisor restarts. A verified earlier deadline always tightens the
+  window. If the deadline has already passed at takeover, the round has no
+  kill budget while normal `StopUnit` and quarantine still proceed.
+- Without an audiod request the supervisor reuses any verified close timing
+  already recorded for the generation. For a fixed stop linkage triggered by
+  a verified member exit, the nonzero `ExecMainExitTimestampMonotonic` for the
+  original `InvocationID` is used as a conservative upper-bound start for the
+  kill window only. The exit timestamp proves that exit, not that no audiod
+  close happened earlier; the record keeps `first_close_proven=false` and
+  `close_timing_status=observed_exit_timestamp_not_proven_first_close` so the
+  source and uncertainty are explicit. When the supervisor itself first issues
+  the close (for example authority loss while the group is active), it records
+  the actual `StopUnit` issuance moment (`close_source=supervisor_stop_unit`,
+  `first_close_proven=true`) in the same step as issuing the close, never the
+  earlier registration time. A synthetic start or restart with no verified
+  anchor leaves the close unproven and authorizes no kill while normal
+  `StopUnit` and quarantine continue. If an earlier close cannot be ruled out
+  and its deadline cannot be verified, there is no new kill round.
 - It then issues `StopUnit` only to members whose current `InvocationID`
   and `ControlGroup` match the recorded instance. A same-name replacement is
   never stopped or killed, and never overwrites the recorded invocation, PID
@@ -125,13 +174,95 @@ Window behavior:
   `journalctl` call is bounded (300 ms / 500 ms) so a hung manager cannot
   extend the stop or evidence window.
 - When `stop_window_ms` expires with verified recorded members or cgroups
-  still populated, the watchdog sends `SIGKILL` (`--kill-whom=all`) only to
-  members whose current invocation and cgroup still match the recorded ones.
-  The per-member verification and kill calls run on a separate worker so a
+  still populated, the watchdog attempts `KillUnit(unit, "all", SIGKILL)` only
+  for members whose current invocation and cgroup still match the recorded
+  ones and only inside the effective kill deadline. The request is sent
+  directly to the systemd manager socket (`/run/systemd/private`). The
+  connected peer is authenticated before use against the system manager
+  credentials (`SO_PEERCRED` uid 0, pid 1, and `/proc/1/comm` `systemd`); a
+  mismatch or an unverified target/deadline is not issued and sends no bytes.
+- The KillUnit frame is written on a non-blocking socket. Before the first
+  write and before every continuation of a short write, the supervisor samples
+  the monotonic clock once, compares that same sample with the absolute
+  deadline, and records the first sample as `write_started_at_ns`; a readiness
+  wait is only a short slice bounded by that deadline and never a blocking
+  write. When that same sample is at or after the deadline, it sends zero bytes
+  and records `Expired`. When an observed deadline passes, the supervisor
+  stops initiating or continuing, abandons a partial frame and closes the
+  connection without retrying. The submission outcome is one of four mutually
+  exclusive states:
+  - `Committed`: the complete frame write was observed and reply validation
+    completed strictly before the deadline, and the reply was a valid success
+    reply from the authenticated manager for the same request serial.
+  - `Expired`: the verified deadline passed and zero bytes of the KillUnit
+    frame were written.
+  - `Unconfirmed`: bytes may have been written without an in-window
+    confirmation, for example after a partial write was abandoned, a complete
+    write was observed at or after the deadline, a reply timed out, or a
+    reply was rejected/malformed.
+  - `Not issued`: the target or deadline was not verified and no byte was
+    written.
+  A late reply never changes the recorded outcome and no request is retried.
+  `reply_observed_at_ns` is recorded only for an actual manager reply or error
+  frame; skipped signal frames leave it missing. A reply observed before the
+  deadline but validated at or after it is `Unconfirmed`, not `Committed`.
+  The per-member verification and submission run on a separate worker so a
   slow or blocked manager call cannot delay the quarantine deadline check.
+- **Clock authority and non-revocable boundary.** Timing is judged at the
+  systemd manager side: the manager accepting and executing `KillUnit` is the
+  platform action. `KillUnit` has no deadline parameter, so a scheduling gap
+  after the last deadline check, or execution after a complete frame was
+  queued, cannot be revoked by closing the client connection. This deployment
+  therefore does not promise that a kill request is never sent or executed
+  after a client-side deadline. The observable guarantee is the client-side
+  contract above: no new bytes after an observed deadline, `Committed` only
+  for an in-window frame write and validated in-window success reply, and
+  `Unconfirmed` recorded instead of `Committed` when execution or a reply is
+  observed late. Hard rejection of late execution would have to be checked by
+  systemd or another lifecycle submission authority at the point where it
+  applies effects to the verified instance.
+- **Diagnostics and protected record.** `deployment.json` retains per boot and
+  group: first stop registration, close issuance time and source,
+  `first_close_proven`, the reported close timing and its validation status,
+  the deployment window end, the separately recorded C-R5 deadline, effective
+  kill deadline and conservative accounting bound, and per stop a kill round
+  plus a list of attempts keyed by `attempt_id`, request id, unit and recorded
+  `InvocationID`. Each attempt records the observed send stage and time, bytes
+  written, reply observation and validation completion times, final outcome
+  and reason. A `Pending` attempt is persisted before any `KillUnit` byte is
+  sent and replaced by the final outcome, so late diagnostics are written
+  directly to the protected record even if quarantine was already persisted.
+  Facts that were not observed are `null`/missing rather than inferred; a
+  missing timestamp means the client did not observe that point, not that the
+  manager did not execute or that no byte was sent. Manager execution time is
+  not observed, so absence of a recorded execution timestamp is not evidence
+  that the manager executed or skipped the kill. Use the protected record
+  (`/var/lib/luwe/audio-supervisor/deployment.json` via the deployment's
+  maintenance access) to reconcile an old generation; `Committed` confirms
+  the request only, never that the group is `stopped`, and closure evidence
+  plus the C-R5 quarantine rules still decide `stopped` versus `quarantined`.
+  A broken connection, timeout or late receipt is not a basis for restarting
+  a generation or reopening a quarantined stop.
+- **Restart, old-request disposition and new generations.** A supervisor
+  restart inside the original window keeps the recorded `kill_round` and
+  attempts and does not reset the watchdog send state; the same round is not
+  retransmitted. A new generation is refused while any old group has a kill
+  round without zero-byte proof per attempt, or any attempt that is `Pending`,
+  `Committed`, `Unconfirmed`, or wrote bytes: `KillUnit` names the unit, so
+  cleared old objects or a broken connection do not rule out a later effect on
+  a same-name instance. Admission resumes only after an authoritative
+  disposition document at `kill_disposition.disposition_path` matches the same
+  boot and group and sets `all_requests_disposed: true` (JSON
+  `{source,boot,group,observed_at_ns,all_requests_disposed}`), with the full
+  closure evidence still required; the accepted disposition is stored on the
+  group record. A missing, malformed, wrong-boot/group or negative disposition
+  keeps the start gate closed, and the 500 ms accounting is never extended to
+  wait for an old reply.
 - The accounting/quarantine deadline is independent of the declared stop and
-  kill windows: it is `min(quarantine_window_ms, stop_window_ms +
-  kill_window_ms)`, never later than `500 ms`, and configuration can only
+  kill windows: for a proven close it is the earlier of the C-R5 deadline and
+  the declared stop+kill window end; for an unproven close it is the separate
+  registration-based accounting bound. In both cases it never exceeds
+  `quarantine_window_ms` / the frozen `500 ms`, and configuration can only
   shorten it. When that deadline passes, the watchdog independently persists
   `quarantined` for any remaining residue or missing closure evidence even if
   the serial coordinator is blocked in manager I/O, and stop evidence is not
@@ -141,7 +272,10 @@ Window behavior:
   `quarantined` before collecting evidence, and the watchdog stays active
   until the terminal record, including a completed `stopped`, is durable.
   The watchdog re-samples the monotonic clock after dispatching work and
-  never reuses a timestamp sampled before a manager or kill call.
+  never reuses a timestamp sampled before a manager or kill call. When the
+  declared kill window and the quarantine deadline end together, the watchdog
+  orders that boundary against any closure proof recorded under the same
+  deadline state instead of waiting on a separate wall-clock timer.
 - Closure proof inside the `500 ms` deadline covers the fixed units and their
   invocation pairing, recursive cgroup emptiness, ALSA substream state,
   managed endpoint/socket closure, open `/proc/<pid>/fd` descriptor holders,

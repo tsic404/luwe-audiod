@@ -285,15 +285,23 @@ process instance (PID, UID and `/proc` start time) via `SO_PEERCRED` and
 
 Both operations carry `v:1`:
 
-- `StopGroup {id,boot,group,reason}` — requests that the supervisor stop the
-  candidate group generation. `id` is the audiod-generated request identifier;
-  `boot` is the kernel boot id; `group` is the supervisor-assigned candidate
-  group; `reason` is one of `close_unproven`, `graph_failed` or
-  `authority_lost`. A receipt is `{v,op:"StopGroup",id,status:"accepted",boot,
-  group,supervisor}`. Replaying the same request id with the same parameters
-  reads the original receipt; reusing the same id with changed parameters is
+- `StopGroup {id,boot,group,reason,close_timing?}` — requests that the
+  supervisor stop the candidate group generation. `id` is the audiod-generated
+  request identifier; `boot` is the kernel boot id; `group` is the
+  supervisor-assigned candidate group; `reason` is one of `close_unproven`,
+  `graph_failed` or `authority_lost`. `close_timing`, when present, is
+  `{issued_at_ns,deadline_ns}` in `CLOCK_MONOTONIC` nanoseconds captured when
+  audiod issued the close; `deadline_ns` is `issued_at_ns` plus `500 ms` or a
+  shorter applicable hard deadline, not recalculated on retry. A deadline
+  later than that bound is recorded as rejected, not clamped into an accepted
+  value. Missing or invalid timing does not reject the takeover, but it does
+  not authorize a kill. A receipt is `{v,op:"StopGroup",id,status:"accepted",boot,group,
+  supervisor}`. Replaying the same request id with the same parameters
+  (including identical `close_timing`) reads the original receipt and never
+  updates the recorded timing; reusing the same id with changed parameters is
   `conflict`. A lost receipt is retried once with the identical id, boot,
-  group and reason and never redirects the stop to a new generation.
+  group, reason and close timing and never redirects the stop to a new
+  generation.
 - `ReadAdmission {id,boot,group}` — reads a fresh admission verdict for the
   candidate group. A new request id is generated for every call; no cached
   `verified` result is reused. `status` is `verified` or `blocked`; a

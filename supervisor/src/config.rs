@@ -72,6 +72,13 @@ pub struct DeviceConfirmationPolicy {
     pub confirmation_path: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillDispositionPolicy {
+    #[serde(default)]
+    pub disposition_path: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
@@ -95,6 +102,8 @@ pub struct Policy {
     pub cold_start_journal_check: bool,
     #[serde(default)]
     pub device_confirmation: DeviceConfirmationPolicy,
+    #[serde(default)]
+    pub kill_disposition: KillDispositionPolicy,
 }
 
 fn default_stop_window_ms() -> u64 {
@@ -154,6 +163,7 @@ impl Default for Policy {
             external_substitute_units: default_external_substitute_units(),
             cold_start_journal_check: true,
             device_confirmation: DeviceConfirmationPolicy::default(),
+            kill_disposition: KillDispositionPolicy::default(),
         }
     }
 }
@@ -217,6 +227,11 @@ impl Policy {
                 return Err("device confirmation path must be absolute".into());
             }
         }
+        if let Some(path) = &self.kill_disposition.disposition_path {
+            if !path.is_absolute() {
+                return Err("kill disposition path must be absolute".into());
+            }
+        }
         Ok(())
     }
 
@@ -239,6 +254,12 @@ impl Policy {
         self.quarantine_window_ms
             .min(MAX_QUARANTINE_WINDOW_MS)
             .min(self.stop_window_ms.saturating_add(self.kill_window_ms))
+    }
+
+    /// The C-R5 accounting window measured from the authoritative close time.
+    /// The configured bound may only shorten the frozen 500 ms limit.
+    pub fn c_r5_window_ms(&self) -> u64 {
+        self.quarantine_window_ms.min(MAX_QUARANTINE_WINDOW_MS)
     }
 
     pub fn launch_window(&self) -> Duration {

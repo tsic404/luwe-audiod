@@ -34,7 +34,8 @@ use crate::protocol::{
     RESULT_RETENTION_NS, ROUTE_DELEGATION_TTL_NS, ROUTE_DELEGATION_WINDOW_NS,
 };
 use crate::supervisor::{
-    AdmissionReport, StopBudget, StopReason, SupervisorClient, SUPERVISOR_STOP_BUDGET,
+    close_timing_for_issue, monotonic_now_ns, AdmissionReport, StopBudget, StopReason,
+    SupervisorClient, SUPERVISOR_STOP_BUDGET,
 };
 use crate::PROTOCOL_MAJOR;
 
@@ -3949,6 +3950,9 @@ impl AudioAuthority {
 
     pub fn restart_service(&self) -> Vec<RevocationReadback> {
         let now = self.clock.now_ns();
+        // The authoritative close for this round is issued here, before any
+        // StopGroup request; the close timing must not be recalculated later.
+        let close_issued_at_ns = monotonic_now_ns();
         // Local seal happens first: close control admission, revoke every live
         // gate and shut media delivery down before any StopGroup or graph
         // readback is attempted.
@@ -4047,12 +4051,16 @@ impl AudioAuthority {
             // all share it, and the daemon reuses the same deadline for
             // evidence, quarantine and the bounded failure exit.
             let budget = StopBudget::for_window(SUPERVISOR_STOP_BUDGET);
+            let close_timing = close_issued_at_ns
+                .map(|issued_at_ns| close_timing_for_issue(issued_at_ns, SUPERVISOR_STOP_BUDGET));
             let event_reason = format!(
                 "fault-group restart could not prove all managed instances stopped within {} ms: {detail}",
                 CLOSE_EVIDENCE_WINDOW.as_millis()
             );
             if let Some(client) = self.supervisor_client() {
-                let request = client.prepare_stop_within(stop_reason, &budget).ok();
+                let request = client
+                    .prepare_stop_with_timing(stop_reason, &budget, close_timing)
+                    .ok();
                 let request_id = request
                     .as_ref()
                     .map(|item| item.request_id.clone())
