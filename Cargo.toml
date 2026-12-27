@@ -1,3 +1,30 @@
 [workspace]
 resolver = "2"
 members = ["supervisor"]
+default-members = [".", "supervisor"]
+
+[package]
+name = "luwe-audiod"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "System audio authority, routing policy and revocable media leases for LUWE"
+license = "LicenseRef-proprietary"
+
+[lib]
+name = "luwe_audiod"
+path = "src/lib.rs"
+
+[[bin]]
+name = "luwe-audiod"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
