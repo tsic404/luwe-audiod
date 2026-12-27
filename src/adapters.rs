@@ -25,6 +25,18 @@ use crate::protocol::{
 };
 use crate::supervisor::StopReason;
 
+/// Process-local provenance for a published graph object. It carries the
+/// verified PipeWire `object.serial` and whether the active profile was
+/// confirmed from a device `Profile` parameter, which `merge_graph` needs to
+/// tell a confirmed object from a placeholder or a new instance. It never
+/// enters the wire protocol or a client-visible projection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphObjectProvenance {
+    pub reference: Ref,
+    pub serial: Option<u64>,
+    pub profile_confirmed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphSnapshot {
     pub cards: Vec<AudioCard>,
@@ -34,6 +46,8 @@ pub struct GraphSnapshot {
     pub capture_endpoints: Vec<CaptureEndpoint>,
     pub monitor_endpoints: Vec<MonitorEndpoint>,
     pub hardware_controls: Vec<HardwareControl>,
+    #[serde(default)]
+    pub provenance: Vec<GraphObjectProvenance>,
 }
 
 impl GraphSnapshot {
@@ -46,7 +60,58 @@ impl GraphSnapshot {
             capture_endpoints: Vec::new(),
             monitor_endpoints: Vec::new(),
             hardware_controls: Vec::new(),
+            provenance: Vec::new(),
         }
+    }
+
+    pub fn provenance_for(&self, reference: &Ref) -> Option<&GraphObjectProvenance> {
+        self.provenance
+            .iter()
+            .find(|item| item.reference == *reference)
+    }
+
+    pub fn set_provenance(
+        &mut self,
+        reference: &Ref,
+        serial: Option<u64>,
+        profile_confirmed: bool,
+    ) {
+        let entry = GraphObjectProvenance {
+            reference: reference.clone(),
+            serial,
+            profile_confirmed,
+        };
+        if let Some(existing) = self
+            .provenance
+            .iter_mut()
+            .find(|item| item.reference == *reference)
+        {
+            *existing = entry;
+        } else {
+            self.provenance.push(entry);
+        }
+    }
+
+    pub fn rekey_provenance(&mut self, from: &Ref, to: &Ref) {
+        if from == to {
+            return;
+        }
+        for entry in &mut self.provenance {
+            if entry.reference == *from {
+                entry.reference = to.clone();
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cards.is_empty()
+            && self.profiles.is_empty()
+            && self.ports.is_empty()
+            && self.playback_endpoints.is_empty()
+            && self.capture_endpoints.is_empty()
+            && self.monitor_endpoints.is_empty()
+            && self.hardware_controls.is_empty()
+            && self.provenance.is_empty()
     }
 }
 
@@ -116,6 +181,10 @@ pub struct PrivacyGateReadback {
 
 pub trait AudioGraphBackend: Send + Sync {
     fn read_graph(&self) -> Result<GraphSnapshot, BackendError>;
+    fn read_graph_until(&self, deadline: Instant) -> Result<GraphSnapshot, BackendError> {
+        let _ = deadline;
+        self.read_graph()
+    }
     fn open_stream(
         &self,
         stream_id: &str,
@@ -215,6 +284,8 @@ pub struct FixtureBackend {
 
 struct FixtureState {
     graph: GraphSnapshot,
+    read_graph_failure: Option<String>,
+    read_graph_calls: usize,
     open_streams: BTreeMap<String, OpenFixtureStream>,
     session_defaults: BTreeMap<String, Ref>,
     session_default_calls: usize,
@@ -244,6 +315,8 @@ impl FixtureBackend {
         Self {
             state: Mutex::new(FixtureState {
                 graph,
+                read_graph_failure: None,
+                read_graph_calls: 0,
                 open_streams: BTreeMap::new(),
                 session_defaults: BTreeMap::new(),
                 session_default_calls: 0,
@@ -266,6 +339,18 @@ impl FixtureBackend {
 
     pub fn set_profile_failure(&self, failure: Option<&str>) {
         self.state.lock().unwrap().profile_failure = failure.map(str::to_string);
+    }
+
+    pub fn set_graph(&self, graph: GraphSnapshot) {
+        self.state.lock().unwrap().graph = graph;
+    }
+
+    pub fn set_read_graph_failure(&self, failure: Option<&str>) {
+        self.state.lock().unwrap().read_graph_failure = failure.map(str::to_string);
+    }
+
+    pub fn read_graph_calls(&self) -> usize {
+        self.state.lock().unwrap().read_graph_calls
     }
 
     pub fn set_close_failure(&self, failure: Option<&str>) {
@@ -436,7 +521,12 @@ fn dup_fd(fd: &OwnedFd) -> Result<OwnedFd, BackendError> {
 
 impl AudioGraphBackend for FixtureBackend {
     fn read_graph(&self) -> Result<GraphSnapshot, BackendError> {
-        Ok(self.state.lock().unwrap().graph.clone())
+        let mut state = self.state.lock().unwrap();
+        state.read_graph_calls += 1;
+        if let Some(failure) = &state.read_graph_failure {
+            return Err(BackendError::unavailable(failure.clone()));
+        }
+        Ok(state.graph.clone())
     }
 
     fn open_stream(
@@ -618,8 +708,13 @@ impl AudioGraphBackend for FixtureBackend {
             .graph
             .hardware_controls
             .iter_mut()
-            .find(|item| item.reference.id == control.id)
-            .ok_or_else(|| BackendError::unavailable("hardware control disappeared"))?;
+            .find(|item| item.reference == *control)
+            .ok_or_else(|| {
+                BackendError::with_code(
+                    ERR_STALE_GENERATION,
+                    "hardware control generation disappeared",
+                )
+            })?;
         if let Some(percent) = value.get("percent").and_then(Json::as_u64) {
             entry.percent = percent as u8;
         }
@@ -632,16 +727,12 @@ impl AudioGraphBackend for FixtureBackend {
         };
         let response = entry.clone();
         for endpoint in &mut state.graph.playback_endpoints {
-            if endpoint.control_ref.as_ref().map(|item| item.id.as_str())
-                == Some(control.id.as_str())
-            {
+            if endpoint.control_ref.as_ref() == Some(control) {
                 endpoint.hardware_level = Some(level);
             }
         }
         for endpoint in &mut state.graph.capture_endpoints {
-            if endpoint.control_ref.as_ref().map(|item| item.id.as_str())
-                == Some(control.id.as_str())
-            {
+            if endpoint.control_ref.as_ref() == Some(control) {
                 endpoint.hardware_level = Some(level);
             }
         }
@@ -687,6 +778,7 @@ impl AudioGraphBackend for FixtureBackend {
                     .map(|item| item.reference.id.clone()),
             )
             .collect::<Vec<_>>();
+        let mut rekeyed = Vec::new();
         for id in old_endpoints {
             let new_generation = reference_id();
             if let Some(item) = state
@@ -695,9 +787,11 @@ impl AudioGraphBackend for FixtureBackend {
                 .iter_mut()
                 .find(|item| item.reference.id == id)
             {
+                let old_ref = item.reference.clone();
                 item.reference.generation = new_generation.clone();
                 item.profile = Some(profile.clone());
                 item.is_available = target.endpoints.iter().any(|endpoint| endpoint.id == id);
+                rekeyed.push((old_ref, item.reference.clone()));
             }
             if let Some(item) = state
                 .graph
@@ -705,10 +799,15 @@ impl AudioGraphBackend for FixtureBackend {
                 .iter_mut()
                 .find(|item| item.reference.id == id)
             {
+                let old_ref = item.reference.clone();
                 item.reference.generation = new_generation;
                 item.profile = Some(profile.clone());
                 item.is_available = target.endpoints.iter().any(|endpoint| endpoint.id == id);
+                rekeyed.push((old_ref, item.reference.clone()));
             }
+        }
+        for (old_ref, new_ref) in rekeyed {
+            state.graph.rekey_provenance(&old_ref, &new_ref);
         }
         for endpoint_id in &target.endpoints {
             if let Some(item) = state
@@ -781,27 +880,45 @@ impl AudioGraphBackend for FixtureBackend {
             return Err(BackendError::failed(failure));
         }
         state.open_streams.clear();
+        let mut rekeyed = Vec::new();
         for card in &mut state.graph.cards {
+            let old_ref = card.reference.clone();
             card.reference.generation = reference_id();
             card.hardware_generation = reference_id();
+            rekeyed.push((old_ref, card.reference.clone()));
         }
         for profile in &mut state.graph.profiles {
+            let old_ref = profile.reference.clone();
             profile.reference.generation = reference_id();
+            rekeyed.push((old_ref, profile.reference.clone()));
         }
         for port in &mut state.graph.ports {
+            let old_ref = port.reference.clone();
             port.reference.generation = reference_id();
+            rekeyed.push((old_ref, port.reference.clone()));
         }
         for endpoint in &mut state.graph.playback_endpoints {
+            let old_ref = endpoint.reference.clone();
             endpoint.reference.generation = reference_id();
+            rekeyed.push((old_ref, endpoint.reference.clone()));
         }
         for endpoint in &mut state.graph.capture_endpoints {
+            let old_ref = endpoint.reference.clone();
             endpoint.reference.generation = reference_id();
+            rekeyed.push((old_ref, endpoint.reference.clone()));
         }
         for endpoint in &mut state.graph.monitor_endpoints {
+            let old_ref = endpoint.reference.clone();
             endpoint.reference.generation = reference_id();
+            rekeyed.push((old_ref, endpoint.reference.clone()));
         }
         for control in &mut state.graph.hardware_controls {
+            let old_ref = control.reference.clone();
             control.reference.generation = reference_id();
+            rekeyed.push((old_ref, control.reference.clone()));
+        }
+        for (old_ref, new_ref) in rekeyed {
+            state.graph.rekey_provenance(&old_ref, &new_ref);
         }
         Ok(state.graph.clone())
     }
@@ -1614,6 +1731,8 @@ struct ParsedDevice {
     card_ref: Ref,
     card_name: String,
     active_index: Option<u64>,
+    verified_serial: Option<u64>,
+    profile_confirmed: bool,
     profiles: Vec<BuiltProfile>,
 }
 
@@ -1623,6 +1742,7 @@ struct EndpointRecord {
     kind: StreamCategory,
     node_id: u64,
     serial: String,
+    verified_serial: Option<u64>,
     display_name: String,
     device_id: Option<u64>,
     active_index: Option<u64>,
@@ -1763,9 +1883,10 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
         if !audio_device {
             continue;
         }
-        let serial = props
+        let verified_serial = props
             .and_then(|item| item.get("object.serial"))
-            .and_then(json_u64)
+            .and_then(json_u64);
+        let serial = verified_serial
             .or_else(|| {
                 props
                     .and_then(|item| item.get("object.id"))
@@ -1834,11 +1955,16 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                 }
             }
         }
+        let profile_confirmed = active_index
+            .and_then(|index| profiles.iter().find(|profile| profile.index == index))
+            .is_some();
         devices.push(ParsedDevice {
             id,
             card_ref,
             card_name,
             active_index,
+            verified_serial,
+            profile_confirmed,
             profiles,
         });
     }
@@ -1907,9 +2033,10 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             })
             .unwrap_or("");
         let is_available = !matches!(state, "error" | "removed");
-        let serial = props
+        let verified_serial = props
             .and_then(|item| item.get("object.serial"))
-            .and_then(json_u64)
+            .and_then(json_u64);
+        let serial = verified_serial
             .or_else(|| {
                 props
                     .and_then(|item| item.get("object.id"))
@@ -1968,6 +2095,7 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             kind,
             node_id: id,
             serial,
+            verified_serial,
             display_name,
             device_id,
             active_index,
@@ -2092,6 +2220,11 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             active_profile,
             hardware_generation: device.card_ref.generation.clone(),
         });
+        graph.set_provenance(
+            &device.card_ref,
+            device.verified_serial,
+            device.profile_confirmed,
+        );
         for profile in &device.profiles {
             let binding = ProfileBinding {
                 profile_ref: profile.reference.clone(),
@@ -2100,6 +2233,11 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                 card_ref: device.card_ref.clone(),
             };
             profile_bindings.insert(profile.reference.id.clone(), binding.clone());
+            graph.set_provenance(
+                &profile.reference,
+                device.verified_serial,
+                device.profile_confirmed,
+            );
         }
         device_bindings.insert(
             device.card_ref.id.clone(),
@@ -2157,6 +2295,11 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                 is_available: record.is_available,
                 profiles: profile_refs,
             });
+            graph.set_provenance(
+                port_ref,
+                record.verified_serial,
+                record.profile_ref.is_some(),
+            );
             card_ports
                 .entry(card_ref.id.clone())
                 .or_default()
@@ -2182,6 +2325,11 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                     scope: Some("system".into()),
                     is_available: record.is_available,
                 });
+                graph.set_provenance(
+                    &record.reference,
+                    record.verified_serial,
+                    record.profile_ref.is_some(),
+                );
                 playback_records.push(record.clone());
             }
             StreamCategory::Capture => {
@@ -2199,6 +2347,11 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                     physical_blocked: None,
                     is_capture_allowed: false,
                 });
+                graph.set_provenance(
+                    &record.reference,
+                    record.verified_serial,
+                    record.profile_ref.is_some(),
+                );
             }
             StreamCategory::Monitor => {}
         }
@@ -2209,6 +2362,11 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
                 .push(record.reference.clone());
         }
         if let (Some(control_ref), Some(level)) = (&record.control_ref, record.hardware_level) {
+            graph.set_provenance(
+                control_ref,
+                record.verified_serial,
+                record.profile_ref.is_some(),
+            );
             controls_by_id
                 .entry(control_ref.id.clone())
                 .or_insert_with(|| HardwareControl {
@@ -2293,6 +2451,11 @@ fn parse_inventory(objects: &[Json]) -> SystemInventory {
             audience,
             is_available: playback.is_available,
         });
+        graph.set_provenance(
+            &reference,
+            playback.verified_serial,
+            playback.profile_ref.is_some(),
+        );
         endpoint_bindings.insert(
             reference.id.clone(),
             EndpointBinding {
@@ -3824,6 +3987,10 @@ impl Default for SystemBackend {
 impl AudioGraphBackend for SystemBackend {
     fn read_graph(&self) -> Result<GraphSnapshot, BackendError> {
         Ok(self.inventory()?.graph)
+    }
+
+    fn read_graph_until(&self, deadline: Instant) -> Result<GraphSnapshot, BackendError> {
+        Ok(self.inventory_until(deadline)?.graph)
     }
 
     fn open_stream(

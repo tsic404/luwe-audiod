@@ -318,6 +318,7 @@ pub fn fixture_graph() -> GraphSnapshot {
                 muted: false,
             },
         ],
+        provenance: Vec::new(),
     }
 }
 

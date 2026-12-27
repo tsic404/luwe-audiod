@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
 
 use crate::adapters::{
-    request_supervisor_stop_until, AudioGraphBackend, BackendError, GraphSnapshot, SharedBackend,
-    CLOSE_EVIDENCE_WINDOW,
+    request_supervisor_stop_until, AudioGraphBackend, BackendError, GraphObjectProvenance,
+    GraphSnapshot, SharedBackend, CLOSE_EVIDENCE_WINDOW,
 };
 use crate::identity::{Clock, PeerIdentity, ProcessLiveness, RoleIssuer, SessionDirectory};
 use crate::ipc::recv_datagram;
@@ -49,6 +49,9 @@ const OPEN_ACTIONS: &[&str] = &["open_playback", "open_capture", "open_monitor"]
 /// this lock; the driver/authority/graph I/O that holds `State` cannot delay
 /// the bounded `StopGroup` request or the non-zero exit beyond this window.
 pub(crate) const SEAL_LOCK_WINDOW: Duration = Duration::from_millis(100);
+/// Bound on one driver graph re-read so a slow PipeWire graph cannot stall
+/// lease expiry or a supervisor stop beyond a bounded slice.
+pub(crate) const GRAPH_REFRESH_WINDOW: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
@@ -378,6 +381,9 @@ struct State {
     revocations: Vec<RevocationReadback>,
     subscriptions: BTreeMap<String, SubscriptionRecord>,
     backend_online: bool,
+    retired_graph_refs: BTreeSet<(String, String, String)>,
+    graph_source_epoch: u64,
+    graph_provenance: BTreeMap<(String, String, String), GraphObjectProvenance>,
     supervisor_configured: bool,
     supervisor_group: Option<String>,
     admission_quarantine: Option<AdmissionQuarantine>,
@@ -443,6 +449,9 @@ impl AudioAuthority {
             revocations: Vec::new(),
             subscriptions: BTreeMap::new(),
             backend_online,
+            retired_graph_refs: BTreeSet::new(),
+            graph_source_epoch: 0,
+            graph_provenance: BTreeMap::new(),
             supervisor_configured: false,
             supervisor_group: None,
             admission_quarantine: None,
@@ -1612,6 +1621,8 @@ impl AudioAuthority {
         // Start the candidate group with no graph: a quarantined startup must
         // not expose a previously loaded snapshot before admission verifies.
         state.replace_graph(GraphSnapshot::empty());
+        state.retired_graph_refs.clear();
+        state.graph_source_epoch = state.graph_source_epoch.saturating_add(1);
         self.effects.close_admission();
         state.supervisor_configured = true;
         state.supervisor_group = Some(client.group().to_string());
@@ -2260,6 +2271,73 @@ impl AudioAuthority {
         state.load_graph(graph);
         state.revision += 1;
         true
+    }
+
+    /// Whether the continuous driver should attempt another backend graph
+    /// read. Refreshes stay active across publication phases so objects
+    /// published in any order (cards, profiles, ports, playback, capture,
+    /// monitor endpoints or hardware controls) are merged without a terminal
+    /// readiness latch.
+    pub(crate) fn graph_refresh_needed(&self) -> bool {
+        let supervised = self.supervisor_client().is_some();
+        if supervised && (self.effects.sealed() || !self.effects.admission_open()) {
+            return false;
+        }
+        self.state.try_lock().is_ok()
+    }
+
+    /// Re-reads the backend graph on a bounded cadence and merges newly
+    /// published objects into authority state. Replacement is accepted only
+    /// with positive evidence: an unconfirmed `p0` placeholder becoming a
+    /// confirmed active profile, or a same-ID object whose verified
+    /// `object.serial` changed. Old effects are sealed and closed before the
+    /// commit gate, then current objects are written under `State` +
+    /// `lock_commit_gate()` with no I/O under the gate.
+    pub(crate) fn refresh_backend_graph(&self) -> bool {
+        let supervised = self.supervisor_client().is_some();
+        if supervised && (self.effects.sealed() || !self.effects.admission_open()) {
+            return false;
+        }
+        let epoch_before = match self.state.try_lock() {
+            Ok(state) => state.graph_source_epoch,
+            Err(_) => return false,
+        };
+        let deadline = Instant::now() + GRAPH_REFRESH_WINDOW;
+        let graph = match self.backend.read_graph_until(deadline) {
+            Ok(graph) => graph,
+            Err(_) => return false,
+        };
+        let mut state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(_) => return false,
+        };
+        if state.graph_source_epoch != epoch_before {
+            return false;
+        }
+        if supervised && (self.effects.sealed() || !self.effects.admission_open()) {
+            return false;
+        }
+        let now = self.clock.now_ns();
+        let graph = state.normalize_graph(graph);
+        let mut changed = state.prepare_graph_replacement(&graph, &*self.backend, now);
+        state.backend_online = true;
+        let gate = match self.lock_commit_gate() {
+            Ok(gate) => gate,
+            Err(_) => {
+                if changed {
+                    state.revision += 1;
+                }
+                return changed;
+            }
+        };
+        if state.graph_source_epoch == epoch_before {
+            changed |= state.merge_graph(graph);
+        }
+        drop(gate);
+        if changed {
+            state.revision += 1;
+        }
+        changed
     }
 
     pub fn set_physical_privacy(
@@ -3752,6 +3830,7 @@ impl AudioAuthority {
                 None,
             ));
         }
+        state.retire_card_graph(card_id);
         state.cards.remove(card_id);
         state
             .profiles
@@ -3839,6 +3918,9 @@ impl AudioAuthority {
         for endpoint_id in &old_endpoint_ids {
             revoke_endpoint_streams(&mut state, &*backend, endpoint_id, now, None);
         }
+        for card_id in &old_cards {
+            state.retire_card_graph(card_id);
+        }
         for route in state.session_routes.values_mut() {
             if route
                 .endpoint
@@ -3880,6 +3962,7 @@ impl AudioAuthority {
         {
             let mut state = self.state.lock().unwrap();
             self.sync_pending_diagnostics(&mut state);
+            state.graph_source_epoch = state.graph_source_epoch.saturating_add(1);
             prior_reservations = state.reservations.clone();
             group = state.supervisor_group.clone();
             state.authority_generation = random_hex(16);
@@ -4011,6 +4094,7 @@ impl AudioAuthority {
                     );
                 }
             } else if let Some(graph) = graph_to_load {
+                state.retired_graph_refs.clear();
                 state.load_graph(graph);
             }
             for record in &records {
@@ -4094,6 +4178,26 @@ impl AudioAuthority {
 }
 
 impl State {
+    fn normalize_graph(&self, mut graph: GraphSnapshot) -> GraphSnapshot {
+        for endpoint in &mut graph.capture_endpoints {
+            if let Some(existing) = self
+                .capture_endpoints
+                .get(&endpoint.reference.id)
+                .filter(|existing| existing.reference == endpoint.reference)
+            {
+                endpoint.physical_blocked = existing.physical_blocked;
+            }
+            endpoint.policy_blocked = self
+                .policy_privacy
+                .get(&endpoint.reference.id)
+                .copied()
+                .unwrap_or(endpoint.policy_blocked);
+            endpoint.is_capture_allowed =
+                !endpoint.policy_blocked && endpoint.physical_blocked == Some(false);
+        }
+        graph
+    }
+
     fn replace_graph(&mut self, graph: GraphSnapshot) {
         self.cards.clear();
         self.profiles.clear();
@@ -4102,39 +4206,1038 @@ impl State {
         self.capture_endpoints.clear();
         self.monitor_endpoints.clear();
         self.hardware_controls.clear();
+        self.graph_provenance.clear();
         self.load_graph(graph);
     }
 
     fn load_graph(&mut self, graph: GraphSnapshot) {
-        for card in graph.cards {
+        let GraphSnapshot {
+            cards,
+            profiles,
+            ports,
+            playback_endpoints,
+            capture_endpoints,
+            monitor_endpoints,
+            hardware_controls,
+            provenance,
+        } = graph;
+        let provenance: BTreeMap<GraphRefKey, GraphObjectProvenance> = provenance
+            .into_iter()
+            .map(|item| (ref_key(&item.reference), item))
+            .collect();
+        // Authoritative loads reinstate their own generations; only references
+        // absent from the loaded snapshot stay retired against stale polls.
+        for card in cards {
+            self.retired_graph_refs.remove(&ref_key(&card.reference));
+            self.record_graph_provenance(
+                &card.reference,
+                provenance.get(&ref_key(&card.reference)),
+            );
             self.cards.insert(card.reference.id.clone(), card);
         }
-        for profile in graph.profiles {
+        for profile in profiles {
+            self.retired_graph_refs.remove(&ref_key(&profile.reference));
+            self.record_graph_provenance(
+                &profile.reference,
+                provenance.get(&ref_key(&profile.reference)),
+            );
             self.profiles.insert(profile.reference.id.clone(), profile);
         }
-        for port in graph.ports {
+        for port in ports {
+            self.retired_graph_refs.remove(&ref_key(&port.reference));
+            self.record_graph_provenance(
+                &port.reference,
+                provenance.get(&ref_key(&port.reference)),
+            );
             self.ports.insert(port.reference.id.clone(), port);
         }
-        for endpoint in graph.playback_endpoints {
+        for endpoint in playback_endpoints {
+            self.retired_graph_refs
+                .remove(&ref_key(&endpoint.reference));
+            self.record_graph_provenance(
+                &endpoint.reference,
+                provenance.get(&ref_key(&endpoint.reference)),
+            );
             self.playback_endpoints
                 .insert(endpoint.reference.id.clone(), endpoint);
         }
-        for endpoint in graph.capture_endpoints {
+        for endpoint in capture_endpoints {
             let mut endpoint = endpoint;
+            self.retired_graph_refs
+                .remove(&ref_key(&endpoint.reference));
+            self.record_graph_provenance(
+                &endpoint.reference,
+                provenance.get(&ref_key(&endpoint.reference)),
+            );
             endpoint.is_capture_allowed =
                 !endpoint.policy_blocked && endpoint.physical_blocked == Some(false);
             self.capture_endpoints
                 .insert(endpoint.reference.id.clone(), endpoint);
         }
-        for endpoint in graph.monitor_endpoints {
+        for endpoint in monitor_endpoints {
+            self.retired_graph_refs
+                .remove(&ref_key(&endpoint.reference));
+            self.record_graph_provenance(
+                &endpoint.reference,
+                provenance.get(&ref_key(&endpoint.reference)),
+            );
             self.monitor_endpoints
                 .insert(endpoint.reference.id.clone(), endpoint);
         }
-        for control in graph.hardware_controls {
+        for control in hardware_controls {
+            self.retired_graph_refs.remove(&ref_key(&control.reference));
+            self.record_graph_provenance(
+                &control.reference,
+                provenance.get(&ref_key(&control.reference)),
+            );
             self.hardware_controls
                 .insert(control.reference.id.clone(), control);
         }
     }
+
+    fn record_graph_provenance(
+        &mut self,
+        reference: &Ref,
+        provenance: Option<&GraphObjectProvenance>,
+    ) {
+        let entry = provenance
+            .cloned()
+            .unwrap_or_else(|| GraphObjectProvenance {
+                reference: reference.clone(),
+                serial: None,
+                profile_confirmed: false,
+            });
+        self.graph_provenance.insert(ref_key(reference), entry);
+    }
+
+    fn upgrade_graph_provenance(
+        &mut self,
+        reference: &Ref,
+        provenance: Option<&GraphObjectProvenance>,
+    ) {
+        let Some(provenance) = provenance else {
+            return;
+        };
+        let entry = self
+            .graph_provenance
+            .entry(ref_key(reference))
+            .or_insert_with(|| GraphObjectProvenance {
+                reference: reference.clone(),
+                serial: None,
+                profile_confirmed: false,
+            });
+        if entry.serial.is_none() {
+            entry.serial = provenance.serial;
+        }
+        entry.profile_confirmed |= provenance.profile_confirmed;
+    }
+
+    fn graph_provenance_for(&self, reference: &Ref) -> GraphObjectProvenance {
+        self.graph_provenance
+            .get(&ref_key(reference))
+            .cloned()
+            .unwrap_or_else(|| GraphObjectProvenance {
+                reference: reference.clone(),
+                serial: None,
+                profile_confirmed: false,
+            })
+    }
+
+    fn retire_ref(&mut self, reference: &Ref) {
+        self.retired_graph_refs.insert(ref_key(reference));
+        self.graph_provenance.remove(&ref_key(reference));
+    }
+
+    fn is_retired(&self, reference: &Ref) -> bool {
+        self.retired_graph_refs.contains(&ref_key(reference))
+    }
+
+    /// Marks the current card objects as retired before an authoritative
+    /// removal or replacement so a later driver snapshot cannot resurrect them.
+    fn retire_card_graph(&mut self, card_id: &str) {
+        let mut retired = Vec::new();
+        if let Some(card) = self.cards.get(card_id) {
+            retired.push(card.reference.clone());
+        }
+        let mut endpoint_ids = Vec::new();
+        for endpoint in self.playback_endpoints.values() {
+            if endpoint.card.as_ref().map(|card| card.id.as_str()) == Some(card_id) {
+                retired.push(endpoint.reference.clone());
+                endpoint_ids.push(endpoint.reference.id.clone());
+                if let Some(control) = &endpoint.control_ref {
+                    retired.push(control.clone());
+                }
+            }
+        }
+        for endpoint in self.capture_endpoints.values() {
+            if endpoint.card.as_ref().map(|card| card.id.as_str()) == Some(card_id) {
+                retired.push(endpoint.reference.clone());
+                endpoint_ids.push(endpoint.reference.id.clone());
+                if let Some(control) = &endpoint.control_ref {
+                    retired.push(control.clone());
+                }
+            }
+        }
+        for profile in self.profiles.values() {
+            if profile.card.id == card_id {
+                retired.push(profile.reference.clone());
+            }
+        }
+        for port in self.ports.values() {
+            if port.card.id == card_id {
+                retired.push(port.reference.clone());
+            }
+        }
+        for endpoint in self.monitor_endpoints.values() {
+            if endpoint_ids.contains(&endpoint.playback_endpoint.id) {
+                retired.push(endpoint.reference.clone());
+            }
+        }
+        for reference in retired {
+            self.retire_ref(&reference);
+        }
+    }
+
+    fn remove_graph_object(&mut self, reference: &Ref) -> bool {
+        let removed = match reference.kind.as_str() {
+            "audio_card" => remove_matching_ref(&mut self.cards, reference, |item| &item.reference),
+            "audio_profile" => {
+                remove_matching_ref(&mut self.profiles, reference, |item| &item.reference)
+            }
+            "audio_port" => remove_matching_ref(&mut self.ports, reference, |item| &item.reference),
+            "playback_endpoint" => {
+                remove_matching_ref(&mut self.playback_endpoints, reference, |item| {
+                    &item.reference
+                })
+            }
+            "capture_endpoint" => {
+                remove_matching_ref(&mut self.capture_endpoints, reference, |item| {
+                    &item.reference
+                })
+            }
+            "monitor_endpoint" => {
+                remove_matching_ref(&mut self.monitor_endpoints, reference, |item| {
+                    &item.reference
+                })
+            }
+            "hardware_control" => {
+                remove_matching_ref(&mut self.hardware_controls, reference, |item| {
+                    &item.reference
+                })
+            }
+            _ => false,
+        };
+        if removed {
+            self.graph_provenance.remove(&ref_key(reference));
+        }
+        removed
+    }
+
+    /// Seals and closes effects of objects that the new snapshot replaces with
+    /// positive evidence. Runs under `State` and no commit gate, so backend
+    /// close I/O cannot delay a seal or the closed C-R5 stop deadline.
+    fn prepare_graph_replacement(
+        &mut self,
+        graph: &GraphSnapshot,
+        backend: &dyn AudioGraphBackend,
+        now: u64,
+    ) -> bool {
+        let mut removals: BTreeMap<GraphRefKey, Ref> = BTreeMap::new();
+        let mut retire: BTreeSet<GraphRefKey> = BTreeSet::new();
+        let mut affected_cards: BTreeSet<String> = BTreeSet::new();
+        let mut affected_endpoints: BTreeSet<String> = BTreeSet::new();
+
+        for candidate in &graph.cards {
+            if self.is_retired(&candidate.reference) {
+                continue;
+            }
+            let Some(existing) = self.cards.get(&candidate.reference.id) else {
+                continue;
+            };
+            if existing.reference == candidate.reference {
+                continue;
+            }
+            let old_ref = existing.reference.clone();
+            let old_prov = self.graph_provenance_for(&old_ref);
+            if positive_graph_replacement(
+                &old_ref,
+                Some(&old_prov),
+                &candidate.reference,
+                graph.provenance_for(&candidate.reference),
+            ) {
+                removals.insert(ref_key(&old_ref), old_ref.clone());
+                retire.insert(ref_key(&old_ref));
+                affected_cards.insert(old_ref.id.clone());
+                self.collect_card_graph_removals(
+                    &old_ref,
+                    &mut removals,
+                    &mut retire,
+                    &mut affected_endpoints,
+                );
+            }
+        }
+
+        for candidate in &graph.playback_endpoints {
+            self.detect_endpoint_replacement(
+                &candidate.reference,
+                candidate.port.as_ref(),
+                candidate.control_ref.as_ref(),
+                graph.provenance_for(&candidate.reference),
+                &mut removals,
+                &mut retire,
+                &mut affected_endpoints,
+            );
+        }
+        for candidate in &graph.capture_endpoints {
+            self.detect_endpoint_replacement(
+                &candidate.reference,
+                candidate.port.as_ref(),
+                candidate.control_ref.as_ref(),
+                graph.provenance_for(&candidate.reference),
+                &mut removals,
+                &mut retire,
+                &mut affected_endpoints,
+            );
+        }
+        for candidate in &graph.profiles {
+            if self.is_retired(&candidate.reference) || self.is_retired(&candidate.card) {
+                continue;
+            }
+            let Some(existing) = self.profiles.get(&candidate.reference.id) else {
+                continue;
+            };
+            if existing.reference != candidate.reference {
+                let old_ref = existing.reference.clone();
+                let old_prov = self.graph_provenance_for(&old_ref);
+                if positive_graph_replacement(
+                    &old_ref,
+                    Some(&old_prov),
+                    &candidate.reference,
+                    graph.provenance_for(&candidate.reference),
+                ) {
+                    removals.insert(ref_key(&old_ref), old_ref.clone());
+                    retire.insert(ref_key(&old_ref));
+                }
+            }
+        }
+        for candidate in &graph.ports {
+            if self.is_retired(&candidate.reference) || self.is_retired(&candidate.card) {
+                continue;
+            }
+            let Some(existing) = self.ports.get(&candidate.reference.id) else {
+                continue;
+            };
+            if existing.reference != candidate.reference {
+                let old_ref = existing.reference.clone();
+                let old_prov = self.graph_provenance_for(&old_ref);
+                if positive_graph_replacement(
+                    &old_ref,
+                    Some(&old_prov),
+                    &candidate.reference,
+                    graph.provenance_for(&candidate.reference),
+                ) {
+                    removals.insert(ref_key(&old_ref), old_ref.clone());
+                    retire.insert(ref_key(&old_ref));
+                }
+            }
+        }
+        for candidate in &graph.hardware_controls {
+            if self.is_retired(&candidate.reference) {
+                continue;
+            }
+            let Some(existing) = self.hardware_controls.get(&candidate.reference.id) else {
+                continue;
+            };
+            if existing.reference != candidate.reference {
+                let old_ref = existing.reference.clone();
+                let old_prov = self.graph_provenance_for(&old_ref);
+                if positive_graph_replacement(
+                    &old_ref,
+                    Some(&old_prov),
+                    &candidate.reference,
+                    graph.provenance_for(&candidate.reference),
+                ) {
+                    removals.insert(ref_key(&old_ref), old_ref.clone());
+                    retire.insert(ref_key(&old_ref));
+                }
+            }
+        }
+        for candidate in &graph.monitor_endpoints {
+            if self.is_retired(&candidate.reference)
+                || self.is_retired(&candidate.playback_endpoint)
+            {
+                continue;
+            }
+            let Some(existing) = self.monitor_endpoints.get(&candidate.reference.id) else {
+                continue;
+            };
+            if existing.reference != candidate.reference {
+                let old_ref = existing.reference.clone();
+                let old_prov = self.graph_provenance_for(&old_ref);
+                if positive_graph_replacement(
+                    &old_ref,
+                    Some(&old_prov),
+                    &candidate.reference,
+                    graph.provenance_for(&candidate.reference),
+                ) {
+                    removals.insert(ref_key(&old_ref), old_ref.clone());
+                    retire.insert(ref_key(&old_ref));
+                }
+            }
+        }
+
+        if removals.is_empty() {
+            return false;
+        }
+        let newly_retired = retire;
+        let mut changed = false;
+        for (key, reference) in &removals {
+            if newly_retired.contains(key) {
+                self.retire_ref(reference);
+            } else {
+                self.graph_provenance.remove(key);
+            }
+            if self.remove_graph_object(reference) {
+                changed = true;
+            }
+        }
+        if !newly_retired.is_empty() {
+            for profile in self.profiles.values_mut() {
+                let before = (profile.ports.len(), profile.endpoints.len());
+                profile
+                    .ports
+                    .retain(|port| !newly_retired.contains(&ref_key(port)));
+                profile
+                    .endpoints
+                    .retain(|endpoint| !newly_retired.contains(&ref_key(endpoint)));
+                if before != (profile.ports.len(), profile.endpoints.len()) {
+                    changed = true;
+                }
+            }
+            for port in self.ports.values_mut() {
+                let before = port.profiles.len();
+                port.profiles
+                    .retain(|profile| !newly_retired.contains(&ref_key(profile)));
+                if before != port.profiles.len() {
+                    changed = true;
+                }
+            }
+        }
+        if !affected_endpoints.is_empty() || !affected_cards.is_empty() {
+            for endpoint_id in &affected_endpoints {
+                revoke_endpoint_streams(self, backend, endpoint_id, now, None);
+            }
+            let affected_streams: BTreeSet<String> = self
+                .streams
+                .values()
+                .filter(|stream| {
+                    stream
+                        .endpoint
+                        .as_ref()
+                        .map(|endpoint| affected_endpoints.contains(&endpoint.id))
+                        .unwrap_or(false)
+                })
+                .map(|stream| stream.reference.id.clone())
+                .collect();
+            for offer in self.media_offers.values_mut() {
+                if !offer.confirmed && affected_streams.contains(&offer.stream.id) {
+                    offer.accepted = false;
+                }
+            }
+            let affected_offers: Vec<String> = self
+                .media_offers
+                .iter()
+                .filter(|(_, offer)| {
+                    !offer.confirmed && affected_streams.contains(&offer.stream.id)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for offer_id in affected_offers {
+                self.media_offers.remove(&offer_id);
+            }
+            for stream in self.streams.values_mut() {
+                if affected_streams.contains(&stream.reference.id) {
+                    stream.endpoint = None;
+                    stream.endpoint_binding = None;
+                    stream.open_lease = None;
+                }
+            }
+            self.bindings.retain(|_, binding| {
+                let resource_key = ref_key(&binding.resource);
+                let endpoint_binding = matches!(
+                    binding.resource.kind.as_str(),
+                    "playback_endpoint" | "capture_endpoint" | "monitor_endpoint"
+                );
+                !(newly_retired.contains(&resource_key)
+                    || (binding.resource.kind == "audio_card"
+                        && affected_cards.contains(&binding.resource.id))
+                    || (endpoint_binding && affected_endpoints.contains(&binding.resource.id)))
+            });
+            for lease in self.leases.values_mut() {
+                if matches!(lease.state, LeaseState::Issued | LeaseState::Effective)
+                    && (newly_retired.contains(&ref_key(&lease.target))
+                        || affected_cards.contains(&lease.target.id)
+                        || affected_endpoints.contains(&lease.target.id)
+                        || affected_streams.contains(&lease.target.id)
+                        || lease
+                            .binding
+                            .as_ref()
+                            .map(|binding| !self.bindings.contains_key(&binding.id))
+                            .unwrap_or(false))
+                {
+                    lease.state = LeaseState::Revoked;
+                    if let Some(epoch) = self.gate_epochs.get_mut(&lease.gate_id) {
+                        *epoch = epoch.saturating_add(1);
+                    }
+                }
+            }
+            for route in self.session_routes.values_mut() {
+                let affected = route
+                    .endpoint
+                    .as_ref()
+                    .map(|endpoint| {
+                        affected_endpoints.contains(&endpoint.id)
+                            || newly_retired.contains(&ref_key(endpoint))
+                    })
+                    .unwrap_or(false);
+                if affected {
+                    route.endpoint = None;
+                    route.binding = None;
+                    route.audience_revision = route.audience_revision.saturating_add(1);
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn collect_card_graph_removals(
+        &self,
+        old_card_ref: &Ref,
+        removals: &mut BTreeMap<GraphRefKey, Ref>,
+        retire: &mut BTreeSet<GraphRefKey>,
+        affected_endpoints: &mut BTreeSet<String>,
+    ) {
+        let mut add = |reference: &Ref| {
+            removals.insert(ref_key(reference), reference.clone());
+            retire.insert(ref_key(reference));
+        };
+        for profile in self.profiles.values() {
+            if profile.card == *old_card_ref {
+                add(&profile.reference);
+            }
+        }
+        for port in self.ports.values() {
+            if port.card == *old_card_ref {
+                add(&port.reference);
+            }
+        }
+        let mut endpoint_refs = Vec::new();
+        for endpoint in self.playback_endpoints.values() {
+            if endpoint.card.as_ref() == Some(old_card_ref) {
+                endpoint_refs.push(endpoint.reference.clone());
+                add(&endpoint.reference);
+                affected_endpoints.insert(endpoint.reference.id.clone());
+                if let Some(control) = &endpoint.control_ref {
+                    add(control);
+                }
+            }
+        }
+        for endpoint in self.capture_endpoints.values() {
+            if endpoint.card.as_ref() == Some(old_card_ref) {
+                endpoint_refs.push(endpoint.reference.clone());
+                add(&endpoint.reference);
+                affected_endpoints.insert(endpoint.reference.id.clone());
+                if let Some(control) = &endpoint.control_ref {
+                    add(control);
+                }
+            }
+        }
+        for monitor in self.monitor_endpoints.values() {
+            if endpoint_refs.contains(&monitor.playback_endpoint) {
+                add(&monitor.reference);
+                affected_endpoints.insert(monitor.reference.id.clone());
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detect_endpoint_replacement(
+        &self,
+        candidate_ref: &Ref,
+        candidate_port: Option<&Ref>,
+        candidate_control: Option<&Ref>,
+        candidate_prov: Option<&GraphObjectProvenance>,
+        removals: &mut BTreeMap<GraphRefKey, Ref>,
+        retire: &mut BTreeSet<GraphRefKey>,
+        affected_endpoints: &mut BTreeSet<String>,
+    ) {
+        if self.is_retired(candidate_ref) {
+            return;
+        }
+        let existing = match candidate_ref.kind.as_str() {
+            "playback_endpoint" => self.playback_endpoints.get(&candidate_ref.id).map(|item| {
+                (
+                    item.reference.clone(),
+                    item.port.clone(),
+                    item.control_ref.clone(),
+                )
+            }),
+            "capture_endpoint" => self.capture_endpoints.get(&candidate_ref.id).map(|item| {
+                (
+                    item.reference.clone(),
+                    item.port.clone(),
+                    item.control_ref.clone(),
+                )
+            }),
+            _ => None,
+        };
+        let Some((old_ref, old_port, old_control)) = existing else {
+            return;
+        };
+        if old_ref == *candidate_ref {
+            return;
+        }
+        let old_prov = self.graph_provenance_for(&old_ref);
+        if !positive_graph_replacement(&old_ref, Some(&old_prov), candidate_ref, candidate_prov) {
+            return;
+        }
+        removals.insert(ref_key(&old_ref), old_ref.clone());
+        retire.insert(ref_key(&old_ref));
+        affected_endpoints.insert(old_ref.id.clone());
+        for monitor in self.monitor_endpoints.values() {
+            if monitor.playback_endpoint == old_ref {
+                removals.insert(ref_key(&monitor.reference), monitor.reference.clone());
+                retire.insert(ref_key(&monitor.reference));
+                affected_endpoints.insert(monitor.reference.id.clone());
+            }
+        }
+        if let Some(old_port) = old_port {
+            if candidate_port != Some(&old_port) {
+                removals.insert(ref_key(&old_port), old_port.clone());
+                retire.insert(ref_key(&old_port));
+            }
+        }
+        if let Some(old_control) = old_control {
+            let serial_changed = matches!(
+                (
+                    old_prov.serial,
+                    candidate_prov.and_then(|item| item.serial)
+                ),
+                (Some(old_serial), Some(new_serial)) if old_serial != new_serial
+            );
+            let same_control = candidate_control == Some(&old_control);
+            if !same_control && (serial_changed || candidate_control.is_some()) {
+                removals.insert(ref_key(&old_control), old_control.clone());
+                retire.insert(ref_key(&old_control));
+            }
+        }
+    }
+
+    fn merge_graph(&mut self, graph: GraphSnapshot) -> bool {
+        // Additive discovery after replacement effects were sealed: absent
+        // objects are inserted, same-reference objects may only be enriched by
+        // positive confirmation, and references retired from authoritative
+        // operations stay out.
+        let GraphSnapshot {
+            cards,
+            profiles,
+            ports,
+            playback_endpoints,
+            capture_endpoints,
+            monitor_endpoints,
+            hardware_controls,
+            provenance,
+        } = graph;
+        let snapshot_prov: BTreeMap<GraphRefKey, GraphObjectProvenance> = provenance
+            .into_iter()
+            .map(|item| (ref_key(&item.reference), item))
+            .collect();
+        let snapshot_controls: BTreeMap<GraphRefKey, HardwareControl> = hardware_controls
+            .iter()
+            .map(|control| (ref_key(&control.reference), control.clone()))
+            .collect();
+        let playback_candidates: Vec<(String, Ref, Option<Ref>)> = playback_endpoints
+            .iter()
+            .map(|endpoint| {
+                (
+                    endpoint.reference.id.clone(),
+                    endpoint.reference.clone(),
+                    endpoint.control_ref.clone(),
+                )
+            })
+            .collect();
+        let capture_candidates: Vec<(String, Ref, Option<Ref>)> = capture_endpoints
+            .iter()
+            .map(|endpoint| {
+                (
+                    endpoint.reference.id.clone(),
+                    endpoint.reference.clone(),
+                    endpoint.control_ref.clone(),
+                )
+            })
+            .collect();
+        let mut changed = false;
+        for card in cards {
+            if self.is_retired(&card.reference) {
+                continue;
+            }
+            let prov = snapshot_prov.get(&ref_key(&card.reference)).cloned();
+            if let Some(existing) = self.cards.get_mut(&card.reference.id) {
+                if existing.reference == card.reference {
+                    let existing_confirmed = self
+                        .graph_provenance
+                        .get(&ref_key(&existing.reference))
+                        .map(|item| item.profile_confirmed)
+                        .unwrap_or(false);
+                    let candidate_confirmed = prov
+                        .as_ref()
+                        .map(|item| item.profile_confirmed)
+                        .unwrap_or(false);
+                    if !existing_confirmed
+                        && candidate_confirmed
+                        && existing.active_profile.is_none()
+                        && card.active_profile.is_some()
+                    {
+                        existing.active_profile = card.active_profile.clone();
+                        changed = true;
+                    }
+                    self.upgrade_graph_provenance(&card.reference, prov.as_ref());
+                }
+            } else {
+                self.cards.insert(card.reference.id.clone(), card.clone());
+                self.upgrade_graph_provenance(&card.reference, prov.as_ref());
+                changed = true;
+            }
+        }
+        for profile in profiles {
+            if self.is_retired(&profile.reference) || self.is_retired(&profile.card) {
+                continue;
+            }
+            let prov = snapshot_prov.get(&ref_key(&profile.reference)).cloned();
+            if let Some(existing) = self.profiles.get_mut(&profile.reference.id) {
+                if existing.reference == profile.reference {
+                    for port in profile.ports {
+                        if !self.retired_graph_refs.contains(&ref_key(&port))
+                            && !existing.ports.contains(&port)
+                        {
+                            existing.ports.push(port);
+                            changed = true;
+                        }
+                    }
+                    for endpoint in profile.endpoints {
+                        if !self.retired_graph_refs.contains(&ref_key(&endpoint))
+                            && !existing.endpoints.contains(&endpoint)
+                        {
+                            existing.endpoints.push(endpoint);
+                            changed = true;
+                        }
+                    }
+                    self.upgrade_graph_provenance(&profile.reference, prov.as_ref());
+                }
+            } else {
+                self.profiles
+                    .insert(profile.reference.id.clone(), profile.clone());
+                self.upgrade_graph_provenance(&profile.reference, prov.as_ref());
+                changed = true;
+            }
+        }
+        for port in ports {
+            if self.is_retired(&port.reference) || self.is_retired(&port.card) {
+                continue;
+            }
+            let prov = snapshot_prov.get(&ref_key(&port.reference)).cloned();
+            if let Some(existing) = self.ports.get_mut(&port.reference.id) {
+                if existing.reference == port.reference {
+                    for profile in port.profiles {
+                        if !self.retired_graph_refs.contains(&ref_key(&profile))
+                            && !existing.profiles.contains(&profile)
+                        {
+                            existing.profiles.push(profile);
+                            changed = true;
+                        }
+                    }
+                    self.upgrade_graph_provenance(&port.reference, prov.as_ref());
+                }
+            } else {
+                self.ports.insert(port.reference.id.clone(), port.clone());
+                self.upgrade_graph_provenance(&port.reference, prov.as_ref());
+                changed = true;
+            }
+        }
+        for control in hardware_controls {
+            if self.is_retired(&control.reference) {
+                continue;
+            }
+            if let Some(existing) = self.hardware_controls.get(&control.reference.id) {
+                if existing.reference == control.reference {
+                    self.upgrade_graph_provenance(
+                        &control.reference,
+                        snapshot_prov.get(&ref_key(&control.reference)),
+                    );
+                }
+            } else {
+                self.hardware_controls
+                    .insert(control.reference.id.clone(), control.clone());
+                self.upgrade_graph_provenance(
+                    &control.reference,
+                    snapshot_prov.get(&ref_key(&control.reference)),
+                );
+                changed = true;
+            }
+        }
+        for endpoint in playback_endpoints {
+            let card_retired = endpoint
+                .card
+                .as_ref()
+                .map(|card| self.is_retired(card))
+                .unwrap_or(false);
+            if self.is_retired(&endpoint.reference) || card_retired {
+                continue;
+            }
+            let prov = snapshot_prov.get(&ref_key(&endpoint.reference)).cloned();
+            if let Some(existing) = self.playback_endpoints.get_mut(&endpoint.reference.id) {
+                if existing.reference == endpoint.reference {
+                    let existing_confirmed = self
+                        .graph_provenance
+                        .get(&ref_key(&existing.reference))
+                        .map(|item| item.profile_confirmed)
+                        .unwrap_or(false);
+                    let candidate_confirmed = prov
+                        .as_ref()
+                        .map(|item| item.profile_confirmed)
+                        .unwrap_or(false);
+                    if !existing_confirmed
+                        && candidate_confirmed
+                        && enrich_playback_endpoint(existing, &endpoint)
+                    {
+                        changed = true;
+                    }
+                    self.upgrade_graph_provenance(&endpoint.reference, prov.as_ref());
+                }
+            } else {
+                self.playback_endpoints
+                    .insert(endpoint.reference.id.clone(), endpoint.clone());
+                self.upgrade_graph_provenance(&endpoint.reference, prov.as_ref());
+                changed = true;
+            }
+        }
+        for endpoint in capture_endpoints {
+            let endpoint_ref = endpoint.reference.clone();
+            let card_retired = endpoint
+                .card
+                .as_ref()
+                .map(|card| self.is_retired(card))
+                .unwrap_or(false);
+            if self.is_retired(&endpoint.reference) || card_retired {
+                continue;
+            }
+            let prov = snapshot_prov.get(&ref_key(&endpoint.reference)).cloned();
+            if let Some(existing) = self.capture_endpoints.get_mut(&endpoint.reference.id) {
+                if existing.reference == endpoint.reference {
+                    let existing_confirmed = self
+                        .graph_provenance
+                        .get(&ref_key(&existing.reference))
+                        .map(|item| item.profile_confirmed)
+                        .unwrap_or(false);
+                    let candidate_confirmed = prov
+                        .as_ref()
+                        .map(|item| item.profile_confirmed)
+                        .unwrap_or(false);
+                    if !existing_confirmed
+                        && candidate_confirmed
+                        && enrich_capture_endpoint(existing, &endpoint)
+                    {
+                        changed = true;
+                    }
+                    self.upgrade_graph_provenance(&endpoint_ref, prov.as_ref());
+                }
+            } else {
+                let mut endpoint = endpoint;
+                endpoint.is_capture_allowed =
+                    !endpoint.policy_blocked && endpoint.physical_blocked == Some(false);
+                self.capture_endpoints
+                    .insert(endpoint.reference.id.clone(), endpoint.clone());
+                self.upgrade_graph_provenance(&endpoint_ref, prov.as_ref());
+                changed = true;
+            }
+        }
+        for endpoint in monitor_endpoints {
+            if self.is_retired(&endpoint.reference) || self.is_retired(&endpoint.playback_endpoint)
+            {
+                continue;
+            }
+            if let Some(existing) = self.monitor_endpoints.get(&endpoint.reference.id) {
+                if existing.reference == endpoint.reference {
+                    self.upgrade_graph_provenance(
+                        &endpoint.reference,
+                        snapshot_prov.get(&ref_key(&endpoint.reference)),
+                    );
+                }
+            } else {
+                self.monitor_endpoints
+                    .insert(endpoint.reference.id.clone(), endpoint.clone());
+                self.upgrade_graph_provenance(
+                    &endpoint.reference,
+                    snapshot_prov.get(&ref_key(&endpoint.reference)),
+                );
+                changed = true;
+            }
+        }
+        for (id, reference, control) in playback_candidates.into_iter().chain(capture_candidates) {
+            let Some(control_ref) = control else {
+                continue;
+            };
+            if self.is_retired(&reference) || self.is_retired(&control_ref) {
+                continue;
+            }
+            let Some(snapshot_control) = snapshot_controls.get(&ref_key(&control_ref)) else {
+                continue;
+            };
+            if snapshot_control.reference != control_ref {
+                continue;
+            }
+            if let Some(existing_control) = self.hardware_controls.get(&control_ref.id) {
+                if existing_control.reference != control_ref {
+                    continue;
+                }
+            }
+            let level = HardwareLevel {
+                percent: snapshot_control.percent,
+                muted: snapshot_control.muted,
+            };
+            let mut matched = false;
+            if let Some(endpoint) = self.playback_endpoints.get_mut(&id) {
+                if endpoint.reference == reference && endpoint.control_ref.is_none() {
+                    endpoint.control_ref = Some(control_ref.clone());
+                    endpoint.hardware_level = Some(level);
+                    matched = true;
+                }
+            }
+            if let Some(endpoint) = self.capture_endpoints.get_mut(&id) {
+                if endpoint.reference == reference && endpoint.control_ref.is_none() {
+                    endpoint.control_ref = Some(control_ref.clone());
+                    endpoint.hardware_level = Some(level);
+                    matched = true;
+                }
+            }
+            if matched {
+                if !self.hardware_controls.contains_key(&control_ref.id) {
+                    self.hardware_controls
+                        .insert(control_ref.id.clone(), snapshot_control.clone());
+                }
+                self.upgrade_graph_provenance(
+                    &control_ref,
+                    snapshot_prov.get(&ref_key(&control_ref)),
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+type GraphRefKey = (String, String, String);
+
+fn ref_key(reference: &Ref) -> GraphRefKey {
+    (
+        reference.kind.clone(),
+        reference.id.clone(),
+        reference.generation.clone(),
+    )
+}
+
+fn remove_matching_ref<T>(
+    map: &mut BTreeMap<String, T>,
+    reference: &Ref,
+    get_ref: impl Fn(&T) -> &Ref,
+) -> bool {
+    let matches = map
+        .get(&reference.id)
+        .map(|item| get_ref(item) == reference)
+        .unwrap_or(false);
+    if matches {
+        map.remove(&reference.id);
+    }
+    matches
+}
+
+fn positive_graph_replacement(
+    existing_ref: &Ref,
+    existing_prov: Option<&GraphObjectProvenance>,
+    candidate_ref: &Ref,
+    candidate_prov: Option<&GraphObjectProvenance>,
+) -> bool {
+    if existing_ref == candidate_ref {
+        return false;
+    }
+    let existing = existing_prov
+        .cloned()
+        .unwrap_or_else(|| GraphObjectProvenance {
+            reference: existing_ref.clone(),
+            serial: None,
+            profile_confirmed: false,
+        });
+    let candidate = candidate_prov
+        .cloned()
+        .unwrap_or_else(|| GraphObjectProvenance {
+            reference: candidate_ref.clone(),
+            serial: None,
+            profile_confirmed: false,
+        });
+    let same_serial = match (existing.serial, candidate.serial) {
+        (Some(old_serial), Some(new_serial)) => old_serial == new_serial,
+        _ => true,
+    };
+    if !existing.profile_confirmed && candidate.profile_confirmed && same_serial {
+        return true;
+    }
+    matches!(
+        (existing.serial, candidate.serial),
+        (Some(old_serial), Some(new_serial)) if old_serial != new_serial
+    )
+}
+
+fn enrich_playback_endpoint(existing: &mut PlaybackEndpoint, candidate: &PlaybackEndpoint) -> bool {
+    let mut changed = false;
+    if existing.card.is_none() && candidate.card.is_some() {
+        existing.card = candidate.card.clone();
+        changed = true;
+    }
+    if existing.profile.is_none() && candidate.profile.is_some() {
+        existing.profile = candidate.profile.clone();
+        changed = true;
+    }
+    if existing.port.is_none() && candidate.port.is_some() {
+        existing.port = candidate.port.clone();
+        changed = true;
+    }
+    if !existing.is_available && candidate.is_available {
+        existing.is_available = true;
+        changed = true;
+    }
+    changed
+}
+
+fn enrich_capture_endpoint(existing: &mut CaptureEndpoint, candidate: &CaptureEndpoint) -> bool {
+    let mut changed = false;
+    if existing.card.is_none() && candidate.card.is_some() {
+        existing.card = candidate.card.clone();
+        changed = true;
+    }
+    if existing.profile.is_none() && candidate.profile.is_some() {
+        existing.profile = candidate.profile.clone();
+        changed = true;
+    }
+    if existing.port.is_none() && candidate.port.is_some() {
+        existing.port = candidate.port.clone();
+        changed = true;
+    }
+    if !existing.is_available && candidate.is_available {
+        existing.is_available = true;
+        changed = true;
+    }
+    changed
 }
 
 fn is_known_action(action: &str) -> bool {
@@ -5300,7 +6403,7 @@ fn check_system_target(
                     .ok_or_else(|| ProtocolError::new(ERR_INVALID_ARGUMENT))?,
             )
             .map_err(|_| ProtocolError::new(ERR_INVALID_ARGUMENT))?;
-            if intent_control.id != published.id {
+            if intent_control.kind != published.kind || intent_control.id != published.id {
                 return Err(ProtocolError::new(ERR_NOT_AUTHORIZED));
             }
             if intent_control.generation != published.generation {
@@ -6536,8 +7639,19 @@ fn execute_system_write(
             let published = view
                 .control_ref
                 .ok_or_else(|| ProtocolError::new(ERR_UNSUPPORTED))?;
-            if published.id != control_ref.id || published.generation != control_ref.generation {
+            if published.kind != control_ref.kind
+                || published.id != control_ref.id
+                || published.generation != control_ref.generation
+            {
                 return Err(ProtocolError::new(ERR_NOT_AUTHORIZED));
+            }
+            let control_matches = state
+                .hardware_controls
+                .get(&control_ref.id)
+                .map(|item| item.reference == control_ref)
+                .unwrap_or(false);
+            if !control_matches {
+                return Err(ProtocolError::new(ERR_STALE_GENERATION));
             }
             let previous_level = state
                 .hardware_controls
@@ -6566,16 +7680,12 @@ fn execute_system_write(
                 muted: actual.muted,
             };
             for endpoint in state.playback_endpoints.values_mut() {
-                if endpoint.control_ref.as_ref().map(|item| item.id.as_str())
-                    == Some(actual.reference.id.as_str())
-                {
+                if endpoint.control_ref.as_ref() == Some(&actual.reference) {
                     endpoint.hardware_level = Some(level);
                 }
             }
             for endpoint in state.capture_endpoints.values_mut() {
-                if endpoint.control_ref.as_ref().map(|item| item.id.as_str())
-                    == Some(actual.reference.id.as_str())
-                {
+                if endpoint.control_ref.as_ref() == Some(&actual.reference) {
                     endpoint.hardware_level = Some(level);
                 }
             }
@@ -6678,6 +7788,7 @@ fn execute_system_write(
                     }));
                 }
             };
+            state.retire_card_graph(&card.reference.id);
             state.cards.remove(&card.reference.id);
             state
                 .profiles
@@ -7109,6 +8220,7 @@ fn withdraw_graph(state: &mut State, undo: GraphUndo) -> Result<(), ProtocolErro
             let snapshot = backend
                 .set_profile(&card, &previous)
                 .map_err(backend_error)?;
+            state.retire_card_graph(&card.id);
             state.replace_graph(snapshot);
         }
         GraphUndo::Privacy {
