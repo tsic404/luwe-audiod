@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -708,8 +708,20 @@ fn system_backend_restart_bounds_inventory_and_readback_within_c_r5_window() {
     }
 }
 
+fn is_opaque_id(value: &str) -> bool {
+    value.len() == 32 && value.chars().all(|ch| matches!(ch, '0'..='9' | 'a'..='f'))
+}
+
 fn endpoint_ref(backend: &SystemBackend, id: &str) -> Ref {
     let graph = backend.read_graph().unwrap();
+    if id == "source-21" {
+        return graph
+            .capture_endpoints
+            .into_iter()
+            .find(|item| item.name == "Internal Mic")
+            .map(|item| item.reference)
+            .expect("capture endpoint ref");
+    }
     graph
         .playback_endpoints
         .into_iter()
@@ -737,12 +749,14 @@ fn system_backend_reads_graph_and_policy_metadata() {
     let snapshot = backend.read_graph().unwrap();
     assert_eq!(snapshot.cards.len(), 1);
     let card = &snapshot.cards[0];
-    assert_eq!(card.reference.id, "card-10");
+    assert_eq!(card.reference.kind, "audio_card");
+    assert!(is_opaque_id(&card.reference.id));
     assert_eq!(card.name, "Analog Stereo");
-    assert_eq!(card.reference.generation, "pw-dev-10-100");
+    assert!(is_opaque_id(&card.reference.generation));
     assert_eq!(card.hardware_generation, card.reference.generation);
     let active_profile = card.active_profile.as_ref().expect("active profile");
-    assert_eq!(active_profile.id, "card-10-profile-output_analog-stereo-1");
+    assert_eq!(active_profile.kind, "audio_profile");
+    assert!(is_opaque_id(&active_profile.id));
     assert_eq!(snapshot.profiles.len(), 2);
     let active = snapshot
         .profiles
@@ -750,6 +764,7 @@ fn system_backend_reads_graph_and_policy_metadata() {
         .find(|profile| profile.reference == *active_profile)
         .unwrap();
     assert_eq!(active.name, "Analog Stereo Duplex");
+    assert_eq!(active.card, card.reference);
     assert_eq!(active.ports.len(), 3);
     assert_eq!(active.endpoints.len(), 3);
 
@@ -760,7 +775,7 @@ fn system_backend_reads_graph_and_policy_metadata() {
         .unwrap();
     assert_eq!(playback.reference.id, "sink-20");
     assert!(playback.reference.generation.ends_with("-p1"));
-    assert_eq!(playback.card.as_ref().unwrap().id, "card-10");
+    assert_eq!(playback.card.as_ref().unwrap(), &card.reference);
     assert_eq!(playback.profile.as_ref().unwrap(), active_profile);
     assert_eq!(playback.port.as_ref().unwrap().id, "port-20-out");
     assert_eq!(playback.control_ref.as_ref().unwrap().id, "control-20");
@@ -771,9 +786,13 @@ fn system_backend_reads_graph_and_policy_metadata() {
     let capture = snapshot
         .capture_endpoints
         .iter()
-        .find(|endpoint| endpoint.reference.id == "source-21")
+        .find(|endpoint| endpoint.name == "Internal Mic")
         .unwrap();
     assert_eq!(capture.name, "Internal Mic");
+    assert_eq!(capture.reference.kind, "capture_endpoint");
+    assert!(is_opaque_id(&capture.reference.id));
+    assert!(is_opaque_id(&capture.reference.generation));
+    assert_eq!(capture.card.as_ref().unwrap(), &card.reference);
     assert_eq!(capture.hardware_level.unwrap().percent, 50);
     assert_eq!(capture.physical_blocked, None);
     assert!(!capture.is_capture_allowed);
@@ -813,8 +832,8 @@ fn system_backend_parser_records_graph_provenance_and_placeholders() {
     let card = snapshot
         .cards
         .iter()
-        .find(|item| item.reference.id == "card-10")
-        .expect("card-10");
+        .find(|item| item.name == "Analog Stereo")
+        .expect("Analog Stereo card");
     let card_prov = snapshot
         .provenance_for(&card.reference)
         .expect("card provenance");
@@ -841,8 +860,8 @@ fn system_backend_parser_records_graph_provenance_and_placeholders() {
     let capture = snapshot
         .capture_endpoints
         .iter()
-        .find(|item| item.reference.id == "source-21")
-        .expect("source-21");
+        .find(|item| item.name == "Internal Mic")
+        .expect("Internal Mic capture");
     let capture_prov = snapshot
         .provenance_for(&capture.reference)
         .expect("capture provenance");
@@ -890,8 +909,8 @@ fn system_backend_parser_records_graph_provenance_and_placeholders() {
     let card = snapshot
         .cards
         .iter()
-        .find(|item| item.reference.id == "card-10")
-        .expect("fallback card-10");
+        .find(|item| item.name == "Analog Stereo")
+        .expect("fallback Analog Stereo card");
     let card_prov = snapshot
         .provenance_for(&card.reference)
         .expect("fallback card provenance");
@@ -966,6 +985,173 @@ fn system_backend_parser_records_graph_provenance_and_placeholders() {
         .expect("placeholder playback provenance");
     assert_eq!(playback_prov.serial, Some(200));
     assert!(!playback_prov.profile_confirmed);
+}
+
+#[test]
+fn system_backend_graph_parsing_separates_self_generated_from_incomplete_enumeration() {
+    let (graph, backend) = setup();
+    {
+        let mut guard = graph.lock().unwrap();
+        guard.objects.push(json!({
+            "id": 40,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "suspended",
+                "props": {
+                    "media.class": "Audio/Source/Virtual",
+                    "node.name": "virtual_self_source",
+                    "object.serial": 205,
+                    "luwe.audiod.self_generated": true
+                },
+                "params": {}
+            }
+        }));
+    }
+    let snapshot = backend.read_graph().unwrap();
+    assert!(snapshot.raw_enumeration_complete);
+    let self_generated = snapshot
+        .raw_nodes
+        .iter()
+        .find(|node| node.node_id == 40)
+        .expect("self-generated raw node");
+    assert!(
+        self_generated.self_generated,
+        "a complete graph with an unlinked, inputless software source is positive self-proof"
+    );
+    assert!(snapshot
+        .capture_endpoints
+        .iter()
+        .any(|endpoint| endpoint.raw_node_id == Some(40) && endpoint.card.is_none()));
+
+    let (graph, backend) = setup();
+    {
+        let mut guard = graph.lock().unwrap();
+        guard.objects.push(json!({
+            "id": 40,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "suspended",
+                "props": {
+                    "media.class": "Audio/Source/Virtual",
+                    "node.name": "virtual_unproven_source",
+                    "object.serial": 205
+                },
+                "params": {}
+            }
+        }));
+    }
+    let snapshot = backend.read_graph().unwrap();
+    let unproven = snapshot
+        .raw_nodes
+        .iter()
+        .find(|node| node.node_id == 40)
+        .expect("unproven raw node");
+    assert!(
+        !unproven.self_generated,
+        "the same inputless shape without managed-graph provenance is not self-generated"
+    );
+
+    let (graph, backend) = setup();
+    {
+        let mut guard = graph.lock().unwrap();
+        guard.objects.push(json!({
+            "id": 40,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "suspended",
+                "props": {
+                    "media.class": "Audio/Source/Virtual",
+                    "node.name": "virtual_self_source",
+                    "object.serial": 205,
+                    "luwe.audiod.self_generated": true
+                },
+                "params": {}
+            }
+        }));
+        guard.objects.push(json!({
+            "id": 41,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+                "props": {
+                    "node.id": 40,
+                    "port.id": 1,
+                    "port.name": "input_FL",
+                    "port.direction": "in"
+                }
+            }
+        }));
+        guard.objects.push(json!({
+            "id": 51,
+            "type": "PipeWire:Interface:Link",
+            "info": {
+                "output-node-id": 21,
+                "output-port-id": 33,
+                "input-node-id": 40,
+                "input-port-id": 41,
+                "state": "active"
+            }
+        }));
+    }
+    let snapshot = backend.read_graph().unwrap();
+    assert!(snapshot.raw_enumeration_complete);
+    let linked = snapshot
+        .raw_nodes
+        .iter()
+        .find(|node| node.node_id == 40)
+        .expect("linked raw node");
+    assert_eq!(linked.input_ports, 1);
+    assert!(
+        !linked.self_generated,
+        "an external input link disqualifies a self-generated source marker"
+    );
+
+    let (graph, backend) = setup();
+    {
+        let mut guard = graph.lock().unwrap();
+        guard.objects.push(json!({
+            "id": 40,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "suspended",
+                "props": {
+                    "media.class": "Audio/Source/Virtual",
+                    "node.name": "virtual_self_source",
+                    "object.serial": 205,
+                    "luwe.audiod.self_generated": true
+                },
+                "params": {}
+            }
+        }));
+        guard.objects.push(json!({
+            "id": 41,
+            "type": "PipeWire:Interface:Port",
+            "info": {
+                "props": {
+                    "node.id": 40,
+                    "port.id": 1,
+                    "port.name": "input_FL",
+                    "port.direction": "in"
+                }
+            }
+        }));
+        guard.objects.push(json!({
+            "id": 51,
+            "type": "PipeWire:Interface:Link",
+            "info": {
+                "output-node-id": 999,
+                "output-port-id": 998,
+                "input-node-id": 40,
+                "input-port-id": 41,
+                "state": "active"
+            }
+        }));
+    }
+    let snapshot = backend.read_graph().unwrap();
+    assert!(
+        !snapshot.raw_enumeration_complete,
+        "an unenumerable link must not be mistaken for an empty input set"
+    );
+    assert!(snapshot.raw_nodes.iter().all(|node| !node.self_generated));
 }
 
 #[test]
@@ -1202,7 +1388,7 @@ fn system_backend_distributes_and_reads_back_session_and_privacy_policy() {
         graph
             .lock()
             .unwrap()
-            .metadata_value("luwe.audio.privacy.source-21")
+            .metadata_value(&format!("luwe.audio.privacy.{}", capture.id))
             .as_deref(),
         Some("blocked")
     );
@@ -1215,7 +1401,7 @@ fn system_backend_distributes_and_reads_back_session_and_privacy_policy() {
         graph
             .lock()
             .unwrap()
-            .metadata_value("luwe.audio.privacy.source-21")
+            .metadata_value(&format!("luwe.audio.privacy.{}", capture.id))
             .as_deref(),
         Some("open")
     );
@@ -1543,6 +1729,132 @@ fn pipewire_media_bridge_starts_pw_cat_and_reports_full_close_evidence() {
         "clean shutdown must prove endpoint closed, child reaped and pump joined"
     );
     drop(client);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pipewire_capture_pump_checks_submit_gate_before_each_sample() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+
+    let root = std::env::temp_dir().join(format!(
+        "luwe-audiod-pw-gate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("create bridge temp dir");
+    let script = root.join("fake-pw-cat-gate");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/sh\nprintf 'first'\nsleep 0.15\nprintf 'second'\nsleep 0.15\n",
+    )
+    .expect("write gated fake pw-cat");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("executable fake pw-cat");
+    let mut tools = PipeWireTools::commands();
+    tools.pw_cat = script.to_string_lossy().into_owned();
+    let bridge = PipeWireMediaBridge::new(
+        &tools,
+        Some(PathBuf::from("/run/luwe-audiod/pipewire")),
+        None,
+    );
+
+    let gate: luwe_audiod::adapters::MediaPumpSubmit = Arc::new(|_fd, bytes| {
+        // Returning Sent without sending proves the pump itself has no send
+        // path after the gate callback; only the callback commits bytes.
+        luwe_audiod::adapters::MediaSubmitOutcome::Sent(bytes.len())
+    });
+    let (client, service) = UnixStream::pair().expect("media socket pair");
+    let media_fd: OwnedFd = service.into();
+    let session = bridge
+        .start_with_gate(
+            StreamCategory::Capture,
+            "luwe-stream-gated-capture",
+            &media_fd,
+            Some(gate),
+        )
+        .expect("fake pw-cat starts through the gated media bridge");
+    assert!(
+        recv_with_timeout(client.as_raw_fd(), Duration::from_millis(500)).is_empty(),
+        "the pump must not send captured bytes on its own after the gate callback"
+    );
+    assert!(session.shutdown());
+    drop(client);
+
+    let gate_calls = Arc::new(AtomicUsize::new(0));
+    let gate: luwe_audiod::adapters::MediaPumpSubmit = Arc::new(move |fd, bytes| {
+        if gate_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            // SAFETY: fd is the media socket descriptor passed by the pump.
+            let sent =
+                unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
+            if sent == bytes.len() as isize {
+                luwe_audiod::adapters::MediaSubmitOutcome::Sent(bytes.len())
+            } else {
+                luwe_audiod::adapters::MediaSubmitOutcome::Denied
+            }
+        } else {
+            luwe_audiod::adapters::MediaSubmitOutcome::Denied
+        }
+    });
+    let (client, service) = UnixStream::pair().expect("media socket pair");
+    let media_fd: OwnedFd = service.into();
+    let session = bridge
+        .start_with_gate(
+            StreamCategory::Capture,
+            "luwe-stream-gated-capture",
+            &media_fd,
+            Some(gate),
+        )
+        .expect("fake pw-cat starts through the gated media bridge");
+    assert_eq!(
+        recv_with_timeout(client.as_raw_fd(), Duration::from_secs(2)),
+        b"first",
+        "an open gate callback commits the first sample"
+    );
+    assert!(
+        recv_with_timeout(client.as_raw_fd(), Duration::from_millis(500)).is_empty(),
+        "a gate that closes before committing the next sample sends no bytes"
+    );
+    assert!(session.shutdown());
+    drop(client);
+
+    let (client, service) = UnixStream::pair().expect("media socket pair");
+    let media_fd: OwnedFd = service.into();
+    let open_gate: luwe_audiod::adapters::MediaPumpSubmit = Arc::new(|fd, bytes| {
+        // SAFETY: fd is the media socket descriptor passed by the pump.
+        let sent =
+            unsafe { libc::send(fd, bytes.as_ptr().cast(), bytes.len(), libc::MSG_NOSIGNAL) };
+        if sent == bytes.len() as isize {
+            luwe_audiod::adapters::MediaSubmitOutcome::Sent(bytes.len())
+        } else {
+            luwe_audiod::adapters::MediaSubmitOutcome::Denied
+        }
+    });
+    let open_session = bridge
+        .start_with_gate(
+            StreamCategory::Capture,
+            "luwe-stream-open-capture",
+            &media_fd,
+            Some(open_gate),
+        )
+        .expect("fake pw-cat starts through the open media bridge");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut received = Vec::new();
+    while received.len() < 10 && Instant::now() < deadline {
+        let chunk = recv_with_timeout(client.as_raw_fd(), Duration::from_millis(200));
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(
+        received, b"firstsecond",
+        "the control run delivers both samples"
+    );
+    assert!(open_session.shutdown());
+    drop(client);
+
     let _ = std::fs::remove_dir_all(&root);
 }
 

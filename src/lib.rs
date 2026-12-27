@@ -9,6 +9,7 @@ pub mod identity;
 pub mod ipc;
 pub mod lease;
 pub mod model;
+pub mod physical_gate;
 pub mod protocol;
 pub mod supervisor;
 

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
+use crate::physical_gate::PhysicalGateApplicability;
 use crate::protocol::{
     BusSender, Context, ProcessRef, Ref, RouteDelegationOffer, RouteDelegationRequest,
 };
@@ -122,6 +123,8 @@ pub struct AudioCard {
     pub name: String,
     pub active_profile: Option<Ref>,
     pub hardware_generation: String,
+    #[serde(skip)]
+    pub raw_serial: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +179,12 @@ pub struct CaptureEndpoint {
     pub policy_blocked: bool,
     pub physical_blocked: Option<bool>,
     pub is_capture_allowed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_gate_applicability: Option<PhysicalGateApplicability>,
+    #[serde(skip)]
+    pub raw_serial: Option<u64>,
+    #[serde(skip)]
+    pub raw_node_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

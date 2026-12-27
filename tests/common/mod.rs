@@ -140,12 +140,14 @@ pub fn fixture_graph() -> GraphSnapshot {
                 name: "Analog Card A".into(),
                 active_profile: Some(profile_a1.clone()),
                 hardware_generation: "hw-a-1".into(),
+                raw_serial: None,
             },
             AudioCard {
                 reference: card_b.clone(),
                 name: "USB Card B".into(),
                 active_profile: Some(profile_b1.clone()),
                 hardware_generation: "hw-b-1".into(),
+                raw_serial: None,
             },
         ],
         profiles: vec![
@@ -266,6 +268,9 @@ pub fn fixture_graph() -> GraphSnapshot {
                 policy_blocked: false,
                 physical_blocked: Some(false),
                 is_capture_allowed: true,
+                physical_gate_applicability: None,
+                raw_serial: None,
+                raw_node_id: None,
             },
             CaptureEndpoint {
                 reference: cap_b1.clone(),
@@ -283,6 +288,9 @@ pub fn fixture_graph() -> GraphSnapshot {
                 policy_blocked: false,
                 physical_blocked: Some(false),
                 is_capture_allowed: true,
+                physical_gate_applicability: None,
+                raw_serial: None,
+                raw_node_id: None,
             },
         ],
         monitor_endpoints: vec![
@@ -319,6 +327,9 @@ pub fn fixture_graph() -> GraphSnapshot {
             },
         ],
         provenance: Vec::new(),
+        raw_nodes: Vec::new(),
+        raw_links: Vec::new(),
+        raw_enumeration_complete: false,
     }
 }
 

@@ -68,7 +68,7 @@ pub const ROLE_DEADLINE_MAX_NS: u64 = 300 * 1_000_000_000;
 pub const ROUTE_DELEGATION_WINDOW_NS: u64 = 5 * 1_000_000_000;
 pub const ROUTE_DELEGATION_TTL_NS: u64 = 30 * 1_000_000_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Ref {
     pub kind: String,
     pub id: String,

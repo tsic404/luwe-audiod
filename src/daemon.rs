@@ -24,6 +24,11 @@ use crate::ipc::{
     spawn_control_server, spawn_role_server, PeerAuthenticator, ServerHandle, ServerSeal,
     SoPeerCredAuthenticator,
 };
+use crate::physical_gate::{
+    BoottimeClock, FileAdmissionMemberSource, FileRecordSource, PhysicalGateConfig,
+    PhysicalGateRuntime, RandomIdGenerator, SocketGateTransport, SystemctlProbe,
+    DEFAULT_AUTHORITY_CONFIG_PATH, DEFAULT_GATE_CONFIG_PATH,
+};
 use crate::supervisor::{
     close_timing_for_issue, monotonic_now_ns, StopBudget, StopEvent, StopReason, SupervisorClient,
     SupervisorConfig, SUPERVISOR_STOP_BUDGET,
@@ -38,6 +43,8 @@ pub const ENV_TRUSTED_ROLE_UIDS: &str = "LUWE_AUDIOD_TRUSTED_ROLE_UIDS";
 pub const ENV_AUTHORIZATION_FILE: &str = "LUWE_AUDIOD_AUTHORIZATION_FILE";
 pub const ENV_EVENT_DIRECTORY: &str = "LUWE_AUDIOD_EVENT_DIRECTORY";
 pub const ENV_DRIVER_INTERVAL_MS: &str = "LUWE_AUDIOD_DRIVER_INTERVAL_MS";
+pub const ENV_GRANT_AUTHORITY_CONFIG: &str = "LUWE_AUDIOD_GRANT_AUTHORITY_CONFIG";
+pub const ENV_MIC_GATE_CONFIG: &str = "LUWE_AUDIOD_MIC_GATE_CONFIG";
 pub const DEFAULT_DRIVER_INTERVAL_MS: u64 = 50;
 // Seal listeners first and wait only this long for the driver so a driver
 // blocked on authority/graph work cannot delay the C-R5 non-zero exit.
@@ -493,7 +500,9 @@ pub fn spawn_driver(
             // on `State`, so losing supervision is still observed while a
             // driver/authority/graph operation holds that lock.
             authority.probe_supervisor();
+            authority.poll_physical_gate();
             authority.expire_due();
+            let _ = authority.write_protected_gate_diagnostics();
             authority.reconcile_connections(&*directory);
             for event in lifecycle.drain() {
                 authority.apply_lifecycle_event(&event);
@@ -504,6 +513,7 @@ pub fn spawn_driver(
                 && authority.graph_refresh_needed()
             {
                 let _ = authority.refresh_backend_graph();
+                let _ = authority.write_protected_gate_diagnostics();
                 last_graph_refresh = Instant::now();
             }
             if stop_thread.load(Ordering::SeqCst) {
@@ -652,6 +662,64 @@ fn spawn_with_supervisor_client(
         online,
         config.role_issuer.clone(),
     ));
+    let gate_config_paths = match (
+        std::env::var(ENV_GRANT_AUTHORITY_CONFIG)
+            .ok()
+            .filter(|value| !value.is_empty()),
+        std::env::var(ENV_MIC_GATE_CONFIG)
+            .ok()
+            .filter(|value| !value.is_empty()),
+    ) {
+        (Some(authority_path), Some(gate_path)) => {
+            Some((PathBuf::from(authority_path), PathBuf::from(gate_path)))
+        }
+        (None, None) => {
+            let authority_path = PathBuf::from(DEFAULT_AUTHORITY_CONFIG_PATH);
+            let gate_path = PathBuf::from(DEFAULT_GATE_CONFIG_PATH);
+            if authority_path.exists() || gate_path.exists() {
+                Some((authority_path, gate_path))
+            } else {
+                None
+            }
+        }
+        _ => {
+            return Err(
+                "both grant authority and mic gate protected config paths must be configured"
+                    .into(),
+            );
+        }
+    };
+    if let Some((authority_path, gate_path)) = gate_config_paths {
+        let physical_config = PhysicalGateConfig::from_paths(&authority_path, &gate_path)
+            .map_err(|error| format!("protected physical gate config: {error}"))?;
+        let probe = Arc::new(SystemctlProbe::default());
+        let records = Arc::new(FileRecordSource::new(
+            physical_config.authority.device_grants_path.clone(),
+            physical_config.authority.graph_bindings_path.clone(),
+            Some(physical_config.authority.grants_path.clone()),
+            Some(physical_config.authority.authority_uid),
+        ));
+        let transport = Arc::new(SocketGateTransport::new(
+            physical_config.clone(),
+            probe.clone(),
+        ));
+        let runtime = Arc::new(PhysicalGateRuntime::new(
+            physical_config,
+            probe.clone(),
+            records,
+            transport,
+            Arc::new(BoottimeClock),
+            Arc::new(RandomIdGenerator),
+        ));
+        runtime.set_admission_members_source(Some(Arc::new(FileAdmissionMemberSource::new(
+            probe as Arc<dyn crate::physical_gate::SystemManagerProbe>,
+            crate::adapters::configured_pipewire_socket_path(),
+        ))));
+        authority.install_physical_gate(runtime);
+        authority.set_gate_diagnostics_path(Some(
+            config.socket_path.with_file_name("gate-diagnostics.json"),
+        ));
+    }
     // Kept for the post-admission graph read; the authority holds its own clone.
     let backend_for_graph = backend;
     if let Some(authorization) = config.authorization.clone() {
