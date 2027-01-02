@@ -9,8 +9,9 @@ addresses or hardware control files.
 ## Status
 
 Rust implementation of the frozen design at
-`tsic/lume-design@32f7c293eff327d9e19cc7364265b21e4431d4d2`
-(`luwe/design/system-audio.md`: M-R2, C-R4, C-R4-F/R/I/S, C-R5, C-R5-S, C-R5-E;
+`tsic/luwe-design@77aa7ee97b4b89be2c6ed46b4056fc8cf6bda307`
+(`luwe-audiod/design/system-audio.md`: M-R2, C-R4, C-R4-F/R/I/S, C-R4-P,
+C-R5, C-R5-S, C-R5-E;
 `luwe/adr/ADR-001.md` accepted; identity matrix in
 `luwe/design/system-resources.md`).
 
@@ -110,6 +111,20 @@ The following paths remain environment-dependent or incomplete:
   success. Physical privacy blocking is only reported as `physical_blocked`
   when PipeWire exposes evidence; otherwise it stays unknown.
 
+## Managed graph and audio grant chain
+
+- `mic-gate/`: the physical microphone gate publisher/watch CLI, grant
+  authority (v2 catalog and candidate exchange), graph registrar, and the
+  `luwe-audio-graph-change` switch entry. The managed graph observer in
+  `src/graph_observer.rs` owns the backend socket and change gate; the
+  retired `luwe`-side graph producer is not shipped.
+- `src/graph_bindings.rs`, `src/device_policy.rs` and `src/graph_observer.rs`:
+  object-level open proof, M-R1 grant publication/revocation and protected
+  record updates, and proven binding observation with seal holds.
+- `fixtures/audio-mic-gate/` and `fixtures/audio-graph-bindings/`:
+  positive/negative same-version fixtures for the gate, authority, registrar,
+  observer and switch entry.
+
 ## Build and test
 
 Requires Rust 1.80 or newer.
@@ -186,6 +201,8 @@ src/authorization.rs   file-backed system-write and capture consent source
 src/client.rs          luwe-services client connection and action helpers
 src/daemon.rs          daemon entrypoint, sockets, lifecycle spool and driver
 src/main.rs            CLI version flag and daemon startup
+mic-gate/              audio grant catalog, physical gate, registrar, change entry
+fixtures/              same-version audio gate and graph binding fixtures
 tests/                 contract, isolation, modes, revocations and real IPC
 packaging/             systemd unit and Arch Linux package metadata
 docs/                  protocol, clause map, test coverage and operations
@@ -219,6 +236,12 @@ docs/                  protocol, clause map, test coverage and operations
 - [Test coverage](docs/dev/test-coverage.md): assertion coverage and gaps.
 - [Operations](docs/ops/runbook.md): install, permission inputs, restart and
   rollback.
+- [Physical microphone gate](docs/ops/audio-mic-gate.md) and
+  [protocol reference](docs/ref/audio-mic-gate.md).
+- [Grant authority and v2 catalog](docs/ops/audio-grant-authority.md) and
+  [catalog reference](docs/ref/audio-grant-catalog.md).
+- [Managed graph registrar](docs/ops/audio-graph-registrar.md) and
+  [managed graph bindings](docs/ops/audio-graph-bindings.md).
 
 ## Contributing
 

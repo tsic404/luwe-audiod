@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "group_generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "registrar_generation": "1a1b1c1d1e1f20010203040506070809",
+  "cards": [
+    {
+      "serial": 100,
+      "grant": "ffeeddccbbaa99887766554433221100",
+      "device_instance": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "binding_generation": "3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a"
+    }
+  ],
+  "inputs": [
+    {
+      "serial": 200,
+      "card_serial": 100,
+      "actual_input": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+      "binding_generation": "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b"
+    },
+    {
+      "serial": 201,
+      "card_serial": 100,
+      "actual_input": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3",
+      "binding_generation": "3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d"
+    }
+  ]
+}

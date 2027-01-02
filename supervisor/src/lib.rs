@@ -1,3 +1,4 @@
+pub mod admission_members;
 pub mod config;
 pub mod coordinator;
 pub mod diagnostics;

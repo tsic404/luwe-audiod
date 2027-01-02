@@ -285,6 +285,13 @@ records and bindings are in memory and are rebuilt from current graph and
 authorization state. If a live backend cannot provide closing evidence, keep
 the affected device quarantined rather than claiming a rollback.
 
+## Managed graph bindings
+
+The managed PipeWire graph observer (`luwe-audio-graph-observer.service`),
+the M-R1 device policy entry (`luwe-audio-device-policy`) and the managed
+change entry (`luwe-audio-graph-change`) are documented in
+[Managed graph bindings](audio-graph-bindings.md).
+
 ## Known gaps
 
 - The daemon can read a configured session directory and trusted role UID

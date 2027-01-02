@@ -52,6 +52,7 @@ pub struct FakeProcess {
 pub struct FakeCgroup {
     pub populated: u64,
     pub procs: Vec<u32>,
+    pub id: u64,
 }
 
 pub struct FakeKernel {
@@ -61,6 +62,7 @@ pub struct FakeKernel {
     pub alsa: Vec<AlsaSubstream>,
     pub unix_sockets: Vec<UnixSocket>,
     pub unreadable_fd_pids: BTreeSet<u32>,
+    pub next_cgroup_id: u64,
 }
 
 #[derive(Clone)]
@@ -79,6 +81,7 @@ impl FakeKernelView {
                 alsa: Vec::new(),
                 unix_sockets: Vec::new(),
                 unreadable_fd_pids: BTreeSet::new(),
+                next_cgroup_id: 1,
             })),
             clock,
         }
@@ -119,9 +122,24 @@ impl FakeKernelView {
     }
 
     pub fn set_cgroup(&self, path: &str, populated: u64, procs: Vec<u32>) {
-        self.state()
+        let mut state = self.state();
+        let id = state
             .cgroups
-            .insert(path.to_string(), FakeCgroup { populated, procs });
+            .get(path)
+            .map(|entry| entry.id)
+            .unwrap_or_else(|| {
+                let id = state.next_cgroup_id;
+                state.next_cgroup_id = state.next_cgroup_id.wrapping_add(1).max(1);
+                id
+            });
+        state.cgroups.insert(
+            path.to_string(),
+            FakeCgroup {
+                populated,
+                procs,
+                id,
+            },
+        );
     }
 
     pub fn remove_cgroup(&self, path: &str) {
@@ -193,6 +211,10 @@ impl KernelView for FakeKernelView {
             .get(cgroup)
             .map(|entry| entry.procs.clone())
             .unwrap_or_default())
+    }
+
+    fn cgroup_id(&self, cgroup: &str) -> Result<Option<u64>, String> {
+        Ok(self.state().cgroups.get(cgroup).map(|entry| entry.id))
     }
 
     fn alsa_substreams(&self) -> Result<Vec<AlsaSubstream>, String> {

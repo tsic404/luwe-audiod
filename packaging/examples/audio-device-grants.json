@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "grants": [
+    {
+      "grant": "ffeeddccbbaa99887766554433221100",
+      "device_instance": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "inputs": [
+        {
+          "actual_input": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+          "capability": "microphone",
+          "source": "00112233445566778899aabbccddeeff"
+        },
+        {
+          "actual_input": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3",
+          "capability": "non_microphone_capture",
+          "source": null
+        }
+      ]
+    }
+  ]
+}

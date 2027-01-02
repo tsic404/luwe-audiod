@@ -1,0 +1,25 @@
+{
+  "socket": {
+    "path": "/run/luwe/audio-grant/catalog.sock",
+    "group": "luwe-audiod"
+  },
+  "authority": {
+    "unit": "luwe-audio-grant-authority.service",
+    "uid": 903
+  },
+  "audiod": {
+    "unit": "luwe-audiod.service",
+    "uid": 902
+  },
+  "publisher": {
+    "unit": "luwe-audio-mic-gate.service",
+    "uid": 901
+  },
+  "registrar": {
+    "unit": "luwe-audio-graph-registrar.service",
+    "uid": 904
+  },
+  "grants_path": "/var/lib/luwe-audio-grant/catalog.json",
+  "device_grants_path": "/etc/luwe/audio-device-grants.json",
+  "graph_bindings_path": "/run/luwe/audio-graph/bindings.json"
+}

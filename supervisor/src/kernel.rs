@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,7 @@ pub trait KernelView: Send + Sync {
     fn all_pids(&self) -> Result<Vec<u32>, String>;
     fn cgroup_populated(&self, cgroup: &str) -> Result<Option<u64>, String>;
     fn cgroup_procs(&self, cgroup: &str) -> Result<Vec<u32>, String>;
+    fn cgroup_id(&self, cgroup: &str) -> Result<Option<u64>, String>;
     fn alsa_substreams(&self) -> Result<Vec<AlsaSubstream>, String>;
     fn process_fds(&self, pid: u32) -> Result<Vec<FdEntry>, String>;
     fn unix_sockets(&self) -> Result<Vec<UnixSocket>, String>;
@@ -183,6 +185,20 @@ impl KernelView for RealKernelView {
         }
         pids.sort_unstable();
         Ok(pids)
+    }
+
+    fn cgroup_id(&self, cgroup: &str) -> Result<Option<u64>, String> {
+        let relative = cgroup.trim_start_matches('/');
+        let dir = self.root_path("/sys/fs/cgroup").join(relative);
+        match fs::metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => Ok(Some(metadata.ino())),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!(
+                "cannot read cgroup metadata {}: {error}",
+                dir.display()
+            )),
+        }
     }
 
     fn alsa_substreams(&self) -> Result<Vec<AlsaSubstream>, String> {

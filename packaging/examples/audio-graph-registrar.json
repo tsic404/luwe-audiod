@@ -1,0 +1,17 @@
+{
+  "registrar": {
+    "unit": "luwe-audio-graph-registrar.service",
+    "uid": 904
+  },
+  "backend": {
+    "unit": "luwe-audio-graph-observer.service",
+    "uid": 902
+  },
+  "graph_bindings_path": "/run/luwe/audio-graph/bindings.json",
+  "device_grants_path": "/etc/luwe/audio-device-grants.json",
+  "observation_max_age_ns": 1000000000,
+  "backend_socket": {
+    "path": "/run/luwe/audio-graph-backend/backend.sock",
+    "group": "luwe-audiod"
+  }
+}

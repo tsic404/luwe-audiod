@@ -2,6 +2,8 @@ use std::ffi::CString;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -287,6 +289,8 @@ pub struct SupervisorConfig {
     pub audiod_uid: u32,
     pub audiod_gid: u32,
     pub policy: Policy,
+    #[doc(hidden)]
+    pub epoch_write_failure: Option<Arc<AtomicBool>>,
 }
 
 impl SupervisorConfig {
@@ -315,6 +319,7 @@ impl SupervisorConfig {
             audiod_uid,
             audiod_gid,
             policy,
+            epoch_write_failure: None,
         };
         config.validate()?;
         Ok(config)
@@ -350,6 +355,7 @@ impl SupervisorConfig {
             audiod_uid,
             audiod_gid,
             policy,
+            epoch_write_failure: None,
         }
     }
 
