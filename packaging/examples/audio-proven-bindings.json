@@ -1,0 +1,31 @@
+{
+  "v": 1,
+  "group_generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "backend_generation": "2a2b2c2d2e2f30010203040506070809",
+  "cards": [
+    {
+      "serial": 100,
+      "grant": "ffeeddccbbaa99887766554433221100",
+      "device_instance": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "profile_revision": "4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+    }
+  ],
+  "inputs": [
+    {
+      "serial": 200,
+      "card_serial": 100,
+      "actual_input": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+      "direction": "capture",
+      "source": "00112233445566778899aabbccddeeff",
+      "profile_revision": "4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+    },
+    {
+      "serial": 201,
+      "card_serial": 100,
+      "actual_input": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3",
+      "direction": "capture",
+      "source": null,
+      "profile_revision": "4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+    }
+  ]
+}

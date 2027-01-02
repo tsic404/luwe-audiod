@@ -4827,12 +4827,14 @@ fn media_fd_delivery_rechecks_expiry_after_authority_readback_and_seal() {
 #[test]
 fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change() {
     use luwe_audiod::adapters::{
-        MediaBridge, MediaPumpSubmit, MediaSubmitRequest, PipeWireMediaBridge, PipeWireTools,
+        AudioGraphBackend, MediaBridge, MediaPumpSubmit, MediaSubmitRequest, PipeWireMediaBridge,
+        PipeWireTools,
     };
     use std::os::fd::{AsRawFd, OwnedFd};
-    use std::os::unix::net::UnixStream;
 
-    fn recv_once(fd: std::os::fd::RawFd, timeout: Duration) -> Vec<u8> {
+    const PUMP_BLOCK_BYTES: usize = 8192;
+
+    fn recv_chunk(fd: std::os::fd::RawFd, timeout: Duration) -> Vec<u8> {
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
             let mut poll = libc::pollfd {
@@ -4844,7 +4846,7 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
             if ready <= 0 {
                 continue;
             }
-            let mut buffer = [0u8; 64];
+            let mut buffer = [0u8; PUMP_BLOCK_BYTES];
             let count = unsafe {
                 libc::recv(
                     fd,
@@ -4861,11 +4863,24 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
         Vec::new()
     }
 
+    fn recv_bytes(fd: std::os::fd::RawFd, want: usize, timeout: Duration) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut received = Vec::new();
+        while received.len() < want && std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let chunk = recv_chunk(fd, remaining);
+            if !chunk.is_empty() {
+                received.extend_from_slice(&chunk);
+            }
+        }
+        received
+    }
+
     fn bridge(root: &Path) -> PipeWireMediaBridge {
         let script = root.join("fake-pw-cat");
         std::fs::write(
             &script,
-            "#!/usr/bin/sh\nprintf 'first'\nsleep 0.35\nprintf 'second'\nsleep 0.35\n",
+            "#!/usr/bin/sh\n/usr/bin/dd if=/dev/zero bs=8192 count=1 2>/dev/null\nsleep 0.35\n/usr/bin/dd if=/dev/zero bs=8192 count=1 2>/dev/null\nsleep 0.35\n",
         )
         .expect("write gated fake pw-cat");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
@@ -4877,6 +4892,21 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
             Some(PathBuf::from("/run/luwe-audiod/pipewire")),
             None,
         )
+    }
+
+    fn production_media_pair() -> (OwnedFd, OwnedFd) {
+        let backend = FixtureBackend::new(GraphSnapshot::empty());
+        let endpoint = Ref::new(
+            "capture_endpoint",
+            "aaaa1111aaaa1111aaaa1111aaaa1111",
+            "aaaa1111aaaa1111aaaa1111aaaa1111",
+        );
+        let handle = backend
+            .open_stream("production-media-pair", &endpoint, StreamCategory::Capture)
+            .expect("bounded production media pair");
+        // `fd` is the client end; `service_fd` duplicates the confined service
+        // end that bounded_socket_pair() allocated for the managed stream.
+        (handle.fd, handle.service_fd)
     }
 
     fn open_world() -> (TestWorld, Ref, Ref) {
@@ -4905,7 +4935,8 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
     let root = unique_temp_dir("pw-production-gate");
     let media_bridge = bridge(&root);
 
-    // Positive control: an open gate delivers both pump samples.
+    // Positive control: an open gate delivers both 8192-byte pump blocks
+    // across the bounded production media pair.
     let (world, mic, _) = open_world();
     let gate = world.harness.authority.media_submission_gate();
     let request = MediaSubmitRequest {
@@ -4913,8 +4944,7 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
         category: StreamCategory::Capture,
     };
     let pump_gate: MediaPumpSubmit = Arc::new(move |fd, bytes| gate(&request, fd, bytes));
-    let (client, service) = UnixStream::pair().unwrap();
-    let media_fd: OwnedFd = service.into();
+    let (client, media_fd) = production_media_pair();
     let session = media_bridge
         .start_with_gate(
             StreamCategory::Capture,
@@ -4924,12 +4954,13 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
         )
         .expect("open gate bridge");
     assert_eq!(
-        recv_once(client.as_raw_fd(), Duration::from_secs(2)),
-        b"first"
-    );
-    assert_eq!(
-        recv_once(client.as_raw_fd(), Duration::from_secs(2)),
-        b"second"
+        recv_bytes(
+            client.as_raw_fd(),
+            2 * PUMP_BLOCK_BYTES,
+            Duration::from_secs(2)
+        ),
+        vec![0u8; 2 * PUMP_BLOCK_BYTES],
+        "open gate must deliver both pw-cat blocks intact"
     );
     session.shutdown();
     drop(client);
@@ -4942,8 +4973,7 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
         category: StreamCategory::Capture,
     };
     let pump_gate: MediaPumpSubmit = Arc::new(move |fd, bytes| gate(&request, fd, bytes));
-    let (client, service) = UnixStream::pair().unwrap();
-    let media_fd: OwnedFd = service.into();
+    let (client, media_fd) = production_media_pair();
     let session = media_bridge
         .start_with_gate(
             StreamCategory::Capture,
@@ -4953,15 +4983,16 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
         )
         .expect("seal bridge");
     assert_eq!(
-        recv_once(client.as_raw_fd(), Duration::from_secs(2)),
-        b"first"
+        recv_bytes(client.as_raw_fd(), PUMP_BLOCK_BYTES, Duration::from_secs(2)),
+        vec![0u8; PUMP_BLOCK_BYTES],
+        "the first pw-cat block must arrive before the seal"
     );
     world
         .harness
         .authority
         .seal_local_effects("seal between pump samples");
     assert!(
-        recv_once(client.as_raw_fd(), Duration::from_millis(700)).is_empty(),
+        recv_chunk(client.as_raw_fd(), Duration::from_millis(700)).is_empty(),
         "no sample may be delivered after the seal wins the submission gate"
     );
     session.shutdown();
@@ -4976,8 +5007,7 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
         category: StreamCategory::Capture,
     };
     let pump_gate: MediaPumpSubmit = Arc::new(move |fd, bytes| gate(&request, fd, bytes));
-    let (client, service) = UnixStream::pair().unwrap();
-    let media_fd: OwnedFd = service.into();
+    let (client, media_fd) = production_media_pair();
     let session = media_bridge
         .start_with_gate(
             StreamCategory::Capture,
@@ -4987,8 +5017,9 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
         )
         .expect("rotate bridge");
     assert_eq!(
-        recv_once(client.as_raw_fd(), Duration::from_secs(2)),
-        b"first"
+        recv_bytes(client.as_raw_fd(), PUMP_BLOCK_BYTES, Duration::from_secs(2)),
+        vec![0u8; PUMP_BLOCK_BYTES],
+        "the first pw-cat block must arrive before the Ref generation rotates"
     );
     let mut rotated = base_bindings();
     rotated.inputs[0].binding_generation = "b7777777777777777777777777777777".into();
@@ -4997,7 +5028,7 @@ fn production_media_submit_gate_stops_pump_after_seal_or_ref_generation_change()
     assert!(world.admit(&raw));
     assert_ne!(world.capture_by_name("Internal Mic"), mic);
     assert!(
-        recv_once(client.as_raw_fd(), Duration::from_millis(700)).is_empty(),
+        recv_chunk(client.as_raw_fd(), Duration::from_millis(700)).is_empty(),
         "an old pump bound to the previous Ref generation must not continue"
     );
     session.shutdown();
@@ -7730,6 +7761,58 @@ fn same_admission_member_projection_is_pinned_once_and_epoch_advance_revokes() {
         "an authoritative epoch advance must revoke the old member proof even with the same copy"
     );
     assert!(world.runtime.admitted().is_none());
+}
+
+#[test]
+fn authority_restart_revokes_and_a_fresh_verified_admission_rebinds_the_new_instance() {
+    let (world, _members) = member_world();
+    let boot = read_boot_id().expect("kernel boot id");
+    let pinned = world
+        .runtime
+        .bind_admission_members(member_binding(SUPERVISOR_INVOCATION, GROUP), &boot)
+        .expect("bind same-admission members");
+    assert_eq!(
+        pinned
+            .authority
+            .as_ref()
+            .map(|instance| instance.generation.as_str()),
+        Some(AUTHORITY_GEN)
+    );
+    let raw = raw_graph(true, true);
+    publish_runtime_admission(&world.runtime, &raw, &world.clock);
+    assert!(world.runtime.admitted().is_some());
+
+    world
+        .probe
+        .set_generation(AUTHORITY_UNIT, "88888888888888888888888888888888");
+    world.probe.set_start_time(AUTHORITY_UNIT, 900_000_000);
+    let poll = world.runtime.poll(0);
+    assert!(
+        poll.admission_lost.is_some(),
+        "a restarted grant authority must revoke the admission it no longer backs"
+    );
+    assert!(world.runtime.admitted().is_none());
+
+    let rebound = world
+        .runtime
+        .bind_admission_members(member_binding(SUPERVISOR_INVOCATION, GROUP), &boot)
+        .expect("a fresh supervisor admission binds the live authority instance");
+    assert_eq!(
+        rebound
+            .authority
+            .as_ref()
+            .map(|instance| instance.generation.as_str()),
+        Some("88888888888888888888888888888888")
+    );
+    publish_runtime_admission(&world.runtime, &raw, &world.clock);
+    let admitted = world
+        .runtime
+        .admitted()
+        .expect("re-admission succeeds against the restarted authority");
+    assert_eq!(
+        admitted.authority_generation,
+        "88888888888888888888888888888888"
+    );
 }
 
 #[test]

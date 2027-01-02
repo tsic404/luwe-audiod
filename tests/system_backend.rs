@@ -1693,6 +1693,166 @@ fn system_backend_media_bridge_is_attached_per_direction_and_quiesces_after_clos
 }
 
 #[test]
+fn system_backend_capture_delivers_a_full_pw_cat_block_over_the_bounded_channel() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "luwe-audiod-pw-block-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("create block temp dir");
+    let script = root.join("fake-pw-cat-block");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/sh\n/usr/bin/dd if=/dev/zero bs=8192 count=1 2>/dev/null\nsleep 0.2\n",
+    )
+    .expect("write block fake pw-cat");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("executable fake pw-cat");
+    let graph = Arc::new(Mutex::new(FakeGraph::new()));
+    let runner = Arc::new(FakePipeWire {
+        graph: graph.clone(),
+    });
+    let mut tools = PipeWireTools::commands();
+    tools.pw_cat = script.to_string_lossy().into_owned();
+    let runtime_dir = Some(PathBuf::from("/run/luwe-audiod/pipewire"));
+    let media = Arc::new(PipeWireMediaBridge::new(&tools, runtime_dir.clone(), None));
+    let backend = SystemBackend::with_runner_and_media_bridge(tools, runner, runtime_dir, media);
+    let capture = endpoint_ref(&backend, "source-21");
+    let handle = backend
+        .open_stream("stream-block", &capture, StreamCategory::Capture)
+        .expect("open capture stream");
+    backend
+        .commit_stream("stream-block")
+        .expect("commit capture stream");
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while received.len() < 8192 && Instant::now() < deadline {
+        let chunk = recv_with_timeout(handle.fd.as_raw_fd(), Duration::from_millis(200));
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(
+        received,
+        vec![0u8; 8192],
+        "a full 8192-byte pw-cat block must arrive over the bounded production media channel"
+    );
+    let _ = backend.close_stream("stream-block");
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn system_backend_playback_rejects_an_oversize_message_and_delivers_an_allowed_block() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "luwe-audiod-pw-playback-block-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("create playback temp dir");
+    let playback_file = root.join("playback.raw");
+    let script = root.join("fake-pw-cat-playback");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/usr/bin/sh\nexec /usr/bin/cat > '{}'\n",
+            playback_file.display()
+        ),
+    )
+    .expect("write playback fake pw-cat");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("executable playback fake pw-cat");
+    let graph = Arc::new(Mutex::new(FakeGraph::new()));
+    let runner = Arc::new(FakePipeWire {
+        graph: graph.clone(),
+    });
+    let mut tools = PipeWireTools::commands();
+    tools.pw_cat = script.to_string_lossy().into_owned();
+    let runtime_dir = Some(PathBuf::from("/run/luwe-audiod/pipewire"));
+    let media = Arc::new(PipeWireMediaBridge::new(&tools, runtime_dir.clone(), None));
+    let backend = SystemBackend::with_runner_and_media_bridge(tools, runner, runtime_dir, media);
+    let speakers = endpoint_ref(&backend, "sink-20");
+    let handle = backend
+        .open_stream("stream-playback-block", &speakers, StreamCategory::Playback)
+        .expect("open playback stream");
+    backend
+        .commit_stream("stream-playback-block")
+        .expect("commit playback stream");
+
+    let allowed: Vec<u8> = (0..8160).map(|index| (index % 251) as u8).collect();
+    // SAFETY: handle.fd is the playback client socket owned by this test and
+    // `allowed` is a valid buffer of the stated length.
+    let sent = unsafe {
+        libc::send(
+            handle.fd.as_raw_fd(),
+            allowed.as_ptr().cast(),
+            allowed.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    assert_eq!(
+        sent as usize,
+        allowed.len(),
+        "a block within the playback channel limit must be sent whole"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if std::fs::read(&playback_file)
+            .map(|bytes| bytes.len() >= allowed.len())
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        std::fs::read(&playback_file).unwrap_or_default(),
+        allowed,
+        "the full allowed playback block must reach pw-cat intact"
+    );
+
+    let oversize = vec![0xffu8; 16384];
+    // SAFETY: handle.fd is the playback client socket owned by this test and
+    // `oversize` is a valid buffer of the stated length.
+    let rejected = unsafe {
+        libc::send(
+            handle.fd.as_raw_fd(),
+            oversize.as_ptr().cast(),
+            oversize.len(),
+            libc::MSG_NOSIGNAL,
+        )
+    };
+    assert_eq!(
+        rejected, -1,
+        "a message larger than the pump buffer must be rejected"
+    );
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EMSGSIZE),
+        "an oversize playback message must fail with EMSGSIZE, not be truncated"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        std::fs::read(&playback_file).unwrap_or_default(),
+        allowed,
+        "a rejected playback message must not deliver a truncated prefix"
+    );
+
+    let _ = backend.close_stream("stream-playback-block");
+    drop(handle);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn pipewire_media_bridge_starts_pw_cat_and_reports_full_close_evidence() {
     use std::os::fd::OwnedFd;
     use std::os::unix::fs::PermissionsExt;

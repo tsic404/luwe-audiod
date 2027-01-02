@@ -4337,6 +4337,10 @@ impl KernelView for GatedClockKernel {
         self.inner.cgroup_procs(cgroup)
     }
 
+    fn cgroup_id(&self, cgroup: &str) -> Result<Option<u64>, String> {
+        self.inner.cgroup_id(cgroup)
+    }
+
     fn alsa_substreams(&self) -> Result<Vec<AlsaSubstream>, String> {
         self.inner.alsa_substreams()
     }
@@ -4558,6 +4562,10 @@ impl TimedDescriptorKernel {
 impl KernelView for TimedDescriptorKernel {
     fn boot_id(&self) -> Result<String, String> {
         self.inner.boot_id()
+    }
+
+    fn cgroup_id(&self, cgroup: &str) -> Result<Option<u64>, String> {
+        self.inner.cgroup_id(cgroup)
     }
 
     fn monotonic_now_ns(&self) -> u64 {
@@ -4800,6 +4808,10 @@ impl KernelView for ExactDeadlineProbeKernel {
         self.inner.boot_id()
     }
 
+    fn cgroup_id(&self, cgroup: &str) -> Result<Option<u64>, String> {
+        self.inner.cgroup_id(cgroup)
+    }
+
     fn monotonic_now_ns(&self) -> u64 {
         let now = self.inner.monotonic_now_ns();
         let deadline_ns = self.deadline_ns.load(Ordering::SeqCst);
@@ -4872,6 +4884,10 @@ impl WatchdogFrozenKernel {
 impl KernelView for WatchdogFrozenKernel {
     fn boot_id(&self) -> Result<String, String> {
         self.inner.boot_id()
+    }
+
+    fn cgroup_id(&self, cgroup: &str) -> Result<Option<u64>, String> {
+        self.inner.cgroup_id(cgroup)
     }
 
     fn monotonic_now_ns(&self) -> u64 {
@@ -4952,6 +4968,10 @@ impl BlockingProcessFds {
 impl KernelView for BlockingProcessFds {
     fn boot_id(&self) -> Result<String, String> {
         self.inner.boot_id()
+    }
+
+    fn cgroup_id(&self, cgroup: &str) -> Result<Option<u64>, String> {
+        self.inner.cgroup_id(cgroup)
     }
 
     fn monotonic_now_ns(&self) -> u64 {

@@ -1,0 +1,34 @@
+[Unit]
+Description=LUWE managed audio device grant authority
+Documentation=https://github.com/tsic404/luwe-audiod/blob/main/docs/ops/audio-grant-authority.md
+After=local-fs.target
+Before=luwe-audiod.service luwe-audio-mic-gate.service
+
+[Service]
+Type=simple
+User=luwe-audio-grant
+Group=luwe-audio-grant
+SupplementaryGroups=luwe-audiod
+ExecStart=/usr/bin/luwe-audio-grant-authority
+RuntimeDirectory=luwe/audio-grant
+RuntimeDirectoryMode=0710
+RuntimeDirectoryPreserve=no
+StateDirectory=luwe-audio-grant
+StateDirectoryMode=0755
+ReadWritePaths=/run/luwe/audio-grant /var/lib/luwe-audio-grant
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+Restart=on-failure
+RestartSec=1s
+TimeoutStopSec=5s
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

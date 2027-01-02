@@ -321,7 +321,7 @@ pub fn exact_object<'a>(
     Ok(object)
 }
 
-fn exact_object_with_optional<'a>(
+pub(crate) fn exact_object_with_optional<'a>(
     value: &'a Json,
     required_keys: &[&str],
     optional_keys: &[&str],
@@ -342,7 +342,7 @@ fn exact_object_with_optional<'a>(
     Ok(object)
 }
 
-fn required<'a>(
+pub(crate) fn required<'a>(
     object: &'a Map<String, Json>,
     key: &str,
     label: &str,
@@ -352,25 +352,37 @@ fn required<'a>(
         .ok_or_else(|| GateError::invalid(format!("{label}.{key} is required")))
 }
 
-fn required_str(object: &Map<String, Json>, key: &str, label: &str) -> Result<String, GateError> {
+pub(crate) fn required_str(
+    object: &Map<String, Json>,
+    key: &str,
+    label: &str,
+) -> Result<String, GateError> {
     required(object, key, label)?
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| GateError::invalid(format!("{label}.{key} must be a string")))
 }
 
-fn required_hex(object: &Map<String, Json>, key: &str, label: &str) -> Result<String, GateError> {
+pub(crate) fn required_hex(
+    object: &Map<String, Json>,
+    key: &str,
+    label: &str,
+) -> Result<String, GateError> {
     let value = required_str(object, key, label)?;
     ensure_hex32(&value, &format!("{label}.{key}"))
 }
 
-fn required_u64(object: &Map<String, Json>, key: &str, label: &str) -> Result<u64, GateError> {
+pub(crate) fn required_u64(
+    object: &Map<String, Json>,
+    key: &str,
+    label: &str,
+) -> Result<u64, GateError> {
     required(object, key, label)?
         .as_u64()
         .ok_or_else(|| GateError::invalid(format!("{label}.{key} must be an unsigned integer")))
 }
 
-fn required_array<'a>(
+pub(crate) fn required_array<'a>(
     object: &'a Map<String, Json>,
     key: &str,
     label: &str,
@@ -380,7 +392,7 @@ fn required_array<'a>(
         .ok_or_else(|| GateError::invalid(format!("{label}.{key} must be an array")))
 }
 
-fn required_nullable_str(
+pub(crate) fn required_nullable_str(
     object: &Map<String, Json>,
     key: &str,
     label: &str,
@@ -1699,6 +1711,8 @@ pub struct AuthorityDeploymentConfig {
     pub audiod_uid: u32,
     pub publisher_unit: String,
     pub publisher_uid: u32,
+    pub registrar_unit: Option<String>,
+    pub registrar_uid: Option<u32>,
     pub grants_path: PathBuf,
     pub device_grants_path: PathBuf,
     pub graph_bindings_path: PathBuf,
@@ -1712,35 +1726,24 @@ impl AuthorityDeploymentConfig {
 
     fn from_bytes_inner(bytes: &[u8], allow_missing_bindings: bool) -> Result<Self, GateError> {
         let value = parse_unique_json(bytes)?;
-        let object = if allow_missing_bindings {
-            exact_object_with_optional(
-                &value,
-                &[
-                    "socket",
-                    "authority",
-                    "audiod",
-                    "publisher",
-                    "grants_path",
-                    "device_grants_path",
-                ],
-                &["graph_bindings_path"],
-                "authority_config",
-            )?
-        } else {
-            exact_object(
-                &value,
-                &[
-                    "socket",
-                    "authority",
-                    "audiod",
-                    "publisher",
-                    "grants_path",
-                    "device_grants_path",
-                    "graph_bindings_path",
-                ],
-                "authority_config",
-            )?
-        };
+        let object = exact_object_with_optional(
+            &value,
+            &[
+                "socket",
+                "authority",
+                "audiod",
+                "publisher",
+                "grants_path",
+                "device_grants_path",
+            ],
+            &["graph_bindings_path", "registrar"],
+            "authority_config",
+        )?;
+        if !allow_missing_bindings && !object.contains_key("graph_bindings_path") {
+            return Err(GateError::invalid(
+                "authority_config field set does not match the schema",
+            ));
+        }
         let socket = exact_object(
             required(object, "socket", "authority_config")?,
             &["path", "group"],
@@ -1787,6 +1790,22 @@ impl AuthorityDeploymentConfig {
             required(publisher, "uid", "authority_config.publisher")?,
             "authority_config.publisher.uid",
         )?;
+        let (registrar_unit, registrar_uid) = if let Some(registrar) = object.get("registrar") {
+            let registrar =
+                exact_object(registrar, &["unit", "uid"], "authority_config.registrar")?;
+            (
+                Some(parse_unit_label(
+                    required(registrar, "unit", "authority_config.registrar")?,
+                    "authority_config.registrar.unit",
+                )?),
+                Some(parse_uid(
+                    required(registrar, "uid", "authority_config.registrar")?,
+                    "authority_config.registrar.uid",
+                )?),
+            )
+        } else {
+            (None, None)
+        };
         let grants_path = parse_path_string(object, "grants_path", "authority_config")?;
         let device_grants_path =
             parse_path_string(object, "device_grants_path", "authority_config")?;
@@ -1807,11 +1826,17 @@ impl AuthorityDeploymentConfig {
                 authority_unit.clone(),
                 audiod_unit.clone(),
                 publisher_unit.clone(),
+                registrar_unit.clone().unwrap_or_default(),
             ],
             "authority_config units",
         )?;
         require_distinct(
-            &[authority_uid, audiod_uid, publisher_uid],
+            &[
+                authority_uid,
+                audiod_uid,
+                publisher_uid,
+                registrar_uid.unwrap_or(0),
+            ],
             "authority_config uids",
         )?;
         require_distinct(
@@ -1832,6 +1857,8 @@ impl AuthorityDeploymentConfig {
             audiod_uid,
             publisher_unit,
             publisher_uid,
+            registrar_unit,
+            registrar_uid,
             grants_path,
             device_grants_path,
             graph_bindings_path,
@@ -2004,6 +2031,7 @@ pub struct PhysicalGateConfig {
     pub authority: AuthorityDeploymentConfig,
     pub gate: GateDeploymentConfig,
     pub registrar_unit: String,
+    pub registrar_uid: Option<u32>,
 }
 
 impl PhysicalGateConfig {
@@ -2046,10 +2074,16 @@ impl PhysicalGateConfig {
                 "authority and gate deployment configs disagree on catalog paths",
             ));
         }
+        let registrar_unit = authority
+            .registrar_unit
+            .clone()
+            .unwrap_or_else(|| WIREPLUMBER_UNIT.to_string());
+        let registrar_uid = authority.registrar_uid;
         Ok(Self {
             authority,
             gate,
-            registrar_unit: WIREPLUMBER_UNIT.to_string(),
+            registrar_unit,
+            registrar_uid,
         })
     }
 
@@ -5436,7 +5470,7 @@ impl PhysicalGateRuntime {
                 "the protected admission member projection names a different audiod unit",
             ));
         }
-        if projection.wireplumber.unit != self.config.registrar_unit
+        if projection.wireplumber.unit != WIREPLUMBER_UNIT
             || projection.pipewire.unit != PIPEWIRE_UNIT
         {
             return Err(GateError::unavailable(
@@ -5469,16 +5503,17 @@ impl PhysicalGateRuntime {
         let projection = &proof.projection;
         self.validate_member_projection(&binding, expected_boot, &snapshot)?;
         let registrar_identity = self.registrar_identity(true)?;
-        if registrar_identity.generation != projection.wireplumber.invocation_id
-            || registrar_identity.main_pid != Some(projection.wireplumber.main_pid)
+        if self.config.registrar_unit == WIREPLUMBER_UNIT
+            && (registrar_identity.generation != projection.wireplumber.invocation_id
+                || registrar_identity.main_pid != Some(projection.wireplumber.main_pid))
         {
             return Err(GateError::unavailable(
                 "the live registrar does not match the protected admission member projection",
             ));
         }
         binding.registrar = Some(MemberInstance {
-            generation: projection.wireplumber.invocation_id.clone(),
-            main_pid: Some(projection.wireplumber.main_pid),
+            generation: registrar_identity.generation.clone(),
+            main_pid: registrar_identity.main_pid,
             start_ns: registrar_identity.start_ns,
         });
         let (existing_admission, existing_member_proof) = {
@@ -5944,6 +5979,14 @@ impl PhysicalGateRuntime {
                 ))
             })?;
         let uid = instance.main_pid.and_then(process_effective_uid);
+        if let Some(expected_uid) = self.config.registrar_uid {
+            if uid != Some(expected_uid) {
+                return Err(GateError::unavailable(format!(
+                    "graph registrar unit {} is not running as the configured uid {expected_uid}",
+                    self.config.registrar_unit
+                )));
+            }
+        }
         Ok(RegistrarIdentity {
             generation,
             main_pid: instance.main_pid,
@@ -6089,11 +6132,17 @@ impl PhysicalGateRuntime {
                         "the admission binding has no verified graph registrar member",
                     ));
                 };
-                if registrar.generation != projection.wireplumber.invocation_id
-                    || registrar.main_pid != Some(projection.wireplumber.main_pid)
-                {
+                let live = self.registrar_identity(true)?;
+                if registrar.generation != live.generation || registrar.main_pid != live.main_pid {
                     return Err(GateError::unavailable(
                         "the graph registrar does not match the protected admission member proof",
+                    ));
+                }
+                if projection.wireplumber.unit != WIREPLUMBER_UNIT
+                    || projection.pipewire.unit != PIPEWIRE_UNIT
+                {
+                    return Err(GateError::unavailable(
+                        "the protected admission member proof names a different fixed unit",
                     ));
                 }
                 Ok(())
@@ -8142,7 +8191,7 @@ fn static_error_code(code: &str) -> &'static str {
     }
 }
 
-fn socket_int(
+pub(crate) fn socket_int(
     fd: RawFd,
     level: libc::c_int,
     name: libc::c_int,
@@ -8167,7 +8216,11 @@ fn socket_int(
     Ok(())
 }
 
-fn poll_fd(fd: RawFd, events: libc::c_short, timeout: Duration) -> Result<bool, GateError> {
+pub(crate) fn poll_fd(
+    fd: RawFd,
+    events: libc::c_short,
+    timeout: Duration,
+) -> Result<bool, GateError> {
     let millis = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
     let mut descriptor = libc::pollfd {
         fd,
@@ -8194,7 +8247,7 @@ fn poll_fd(fd: RawFd, events: libc::c_short, timeout: Duration) -> Result<bool, 
     }
 }
 
-fn connect_seqpacket(
+pub(crate) fn connect_seqpacket(
     path: &Path,
     expected_uid: u32,
     expected_pid: Option<u32>,
@@ -8327,7 +8380,7 @@ fn connect_seqpacket(
     ))
 }
 
-fn send_seqpacket(fd: RawFd, payload: &[u8]) -> Result<(), GateError> {
+pub(crate) fn send_seqpacket(fd: RawFd, payload: &[u8]) -> Result<(), GateError> {
     loop {
         // SAFETY: payload is valid for its length and fd is an open socket.
         let sent = unsafe {
@@ -8358,7 +8411,7 @@ fn send_seqpacket(fd: RawFd, payload: &[u8]) -> Result<(), GateError> {
     }
 }
 
-fn recv_seqpacket(
+pub(crate) fn recv_seqpacket(
     fd: RawFd,
     timeout: Duration,
 ) -> Result<Option<(Vec<u8>, crate::ipc::MessageCredentials)>, GateError> {
@@ -8458,7 +8511,7 @@ fn recv_seqpacket(
     }
 }
 
-fn verify_message_credentials(
+pub(crate) fn verify_message_credentials(
     peer: &crate::identity::PeerIdentity,
     credentials: &crate::ipc::MessageCredentials,
 ) -> Result<(), GateError> {
@@ -8791,10 +8844,35 @@ mod deployment_config_tests {
             .expect("startup path tolerates a legacy config without graph bindings");
         assert!(!config.authority.graph_bindings_configured);
         assert_eq!(config.authority.graph_bindings_path, PathBuf::new());
+        assert_eq!(config.registrar_unit, WIREPLUMBER_UNIT);
+        assert_eq!(config.registrar_uid, None);
 
         let strict = PhysicalGateConfig::from_bytes(&authority_config(true), &gate)
             .expect("a configured bindings path parses strictly");
         assert!(strict.authority.graph_bindings_configured);
+    }
+
+    #[test]
+    fn migrated_authority_and_gate_examples_use_the_standalone_registrar() {
+        let authority = include_bytes!("../packaging/examples/audio-grant-authority.json");
+        let gate = include_bytes!("../packaging/examples/audio-mic-gate.json");
+        let config = PhysicalGateConfig::from_bytes(authority, gate)
+            .expect("the migrated authority and mic-gate examples parse");
+        assert_eq!(config.registrar_unit, "luwe-audio-graph-registrar.service");
+        assert_eq!(config.registrar_uid, Some(904));
+        assert!(config.authority.graph_bindings_configured);
+        assert_eq!(
+            config.authority.graph_bindings_path,
+            PathBuf::from("/run/luwe/audio-graph/bindings.json")
+        );
+        assert_eq!(
+            config.authority.socket_path,
+            PathBuf::from("/run/luwe/audio-grant/catalog.sock")
+        );
+        assert_eq!(
+            config.gate.socket_path,
+            PathBuf::from("/run/luwe/audio-mic-gate/control.sock")
+        );
     }
 
     #[test]

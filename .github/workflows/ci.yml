@@ -22,3 +22,4 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo build --locked
       - run: cargo test --locked
+      - run: for script in fixtures/audio-mic-gate/*.sh fixtures/audio-graph-bindings/*.sh; do bash -n "$script"; done

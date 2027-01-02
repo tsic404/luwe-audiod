@@ -12,6 +12,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::admission_members::{
+    start_ticks_to_ns, AdmissionMemberInstance, AdmissionMembersProjection,
+    AdmissionMembersPublisher, PIPEWIRE_UNIT, WIREPLUMBER_UNIT,
+};
 use crate::config::{
     is_fixed_unit_cgroup, unit_cgroup_path, SupervisorConfig, AUDIOD_UNIT, FIXED_UNITS,
     GROUP_TARGET_UNIT, STOP_EVIDENCE_CAPTURE_BUDGET_MS,
@@ -1317,6 +1321,7 @@ pub struct Coordinator {
     next_monitor_ns: u64,
     started: bool,
     shutting_down: bool,
+    admission_members: AdmissionMembersPublisher,
 }
 
 impl Coordinator {
@@ -1352,6 +1357,20 @@ impl Coordinator {
         });
         let now = kernel.monotonic_now_ns();
         let loaded = store.load(&config.supervisor_invocation, now)?;
+        let same_boot_history = (loaded.existed && !loaded.other_boot)
+            || matches!(
+                read_durable_last_launch_boot(&config.durable_dir),
+                DurableLaunchMarker::Recorded(boot) if boot == config.boot_id
+            );
+        let admission_members = AdmissionMembersPublisher::new(
+            config.root.clone(),
+            !same_boot_history,
+            config.audiod_gid,
+            config.epoch_write_failure.clone(),
+        );
+        if let Some(error) = admission_members.failure() {
+            eprintln!("luwe-audio-supervisor: admission member projection unavailable: {error}");
+        }
         let mut record = loaded.record;
         record.supervisor = config.supervisor_invocation.clone();
         if loaded.corrupt {
@@ -1378,6 +1397,7 @@ impl Coordinator {
             next_monitor_ns: now,
             started: false,
             shutting_down: false,
+            admission_members,
         })
     }
 
@@ -1503,6 +1523,12 @@ impl Coordinator {
     }
 
     fn prepare_candidate(&mut self, previous: Option<String>) -> Result<(), String> {
+        if let Err(error) = self.invalidate_admission_members() {
+            self.quarantine_record(vec![format!(
+                "cannot invalidate admission member projection before preparing a candidate: {error}"
+            )])?;
+            return Ok(());
+        }
         let candidate = launch::random_hex_16()?;
         let previous_record = previous
             .as_deref()
@@ -1615,6 +1641,7 @@ impl Coordinator {
     }
 
     fn quarantine_record(&mut self, reasons: Vec<String>) -> Result<(), String> {
+        let _ = self.invalidate_admission_members();
         self.lifecycle = Lifecycle::Quarantined;
         self.record.phase = "quarantined".into();
         self.record.quarantine_reasons = reasons;
@@ -1770,6 +1797,7 @@ impl Coordinator {
         let mut failed = false;
         let mut failure_anchor: Option<SystemCloseAnchor> = None;
         let mut active_count = 0usize;
+        let mut unit_states = BTreeMap::new();
         for unit in FIXED_UNITS {
             let state = match self.systemd.show_unit(unit) {
                 Ok(state) => state,
@@ -1778,6 +1806,7 @@ impl Coordinator {
                     break;
                 }
             };
+            unit_states.insert(unit.to_string(), state.clone());
             let member = group_snapshot
                 .member(unit)
                 .cloned()
@@ -1898,6 +1927,7 @@ impl Coordinator {
                     eprintln!("luwe-audio-supervisor: cannot persist active group: {error}");
                 }
                 self.snapshot_active_objects(now);
+                self.seal_admission_members(&group_id, &unit_states);
                 return;
             }
         }
@@ -2232,6 +2262,11 @@ impl Coordinator {
         recovery_group: Option<String>,
         anchor: Option<SystemCloseAnchor>,
     ) -> Result<(), String> {
+        let admission_invalidation_failed = self.invalidate_admission_members().is_err();
+        let mut relaunch_after_stop = relaunch_after_stop;
+        if admission_invalidation_failed {
+            relaunch_after_stop = false;
+        }
         let recovery = recovery_group.is_some();
         let group_id = match recovery_group {
             Some(group_id) => group_id,
@@ -2252,6 +2287,12 @@ impl Coordinator {
             self.lifecycle = Lifecycle::Stopped;
             return Ok(());
         };
+        if admission_invalidation_failed {
+            self.record_group_note(
+                &group_id,
+                "admission member projection invalidation failed; new generation disabled".into(),
+            );
+        }
         if !recovery
             && (group.phase == "stopped" || (group.phase == "quarantined" && !relaunch_after_stop))
         {
@@ -2525,6 +2566,7 @@ impl Coordinator {
     }
 
     fn fail_closed(&mut self, reason: String) {
+        let _ = self.invalidate_admission_members();
         let recovery_group = self
             .stop
             .as_ref()
@@ -3246,6 +3288,7 @@ impl Coordinator {
         reasons: &[String],
         refs: Option<&EvidenceRefs>,
     ) {
+        let _ = self.invalidate_admission_members();
         self.drain_watchdog_attempts(&stop.group, stop.recovery);
         let now = self.now_ns();
         let mut reasons = reasons.to_vec();
@@ -4189,6 +4232,154 @@ impl Coordinator {
         };
         env.get("INVOCATION_ID").map(String::as_str) == Some(invocation)
             && env.get("LUWE_AUDIOD_SUPERVISOR_GROUP").map(String::as_str) == Some(group)
+    }
+
+    fn invalidate_admission_members(&mut self) -> Result<(), String> {
+        match self.admission_members.invalidate() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                eprintln!(
+                    "luwe-audio-supervisor: cannot invalidate admission member projection: {error}"
+                );
+                Err(error)
+            }
+        }
+    }
+
+    fn confirm_admission_member(
+        &self,
+        group: &GroupRecord,
+        unit: &str,
+        state: &UnitState,
+    ) -> Result<AdmissionMemberInstance, String> {
+        if state.unit != unit || !state.is_active() || state.main_pid == 0 {
+            return Err(format!(
+                "admission member {unit} is not the active manager instance for its unit"
+            ));
+        }
+        let invocation = state
+            .invocation_id
+            .as_deref()
+            .filter(|value| valid_opaque_id(value))
+            .ok_or_else(|| format!("admission member {unit} has no valid invocation id"))?;
+        if !is_fixed_unit_cgroup(&state.control_group, unit) {
+            return Err(format!(
+                "admission member {unit} is outside its fixed cgroup"
+            ));
+        }
+        let member = group
+            .member(unit)
+            .ok_or_else(|| format!("admission member {unit} is absent from the group record"))?;
+        if !member.started
+            || member.invocation.as_deref() != Some(invocation)
+            || member.main_pid != state.main_pid
+            || member.cgroup.as_deref() != Some(state.control_group.as_str())
+        {
+            return Err(format!(
+                "admission member {unit} no longer matches the recorded launch instance"
+            ));
+        }
+        let start_ticks = self
+            .kernel
+            .process_start_time(state.main_pid)
+            .filter(|value| *value > 0)
+            .ok_or_else(|| format!("admission member {unit} process start time is unavailable"))?;
+        if start_ticks != member.main_start_time {
+            return Err(format!("admission member {unit} process instance changed"));
+        }
+        let cgroup = self
+            .kernel
+            .process_cgroup(state.main_pid)
+            .ok_or_else(|| format!("admission member {unit} cgroup membership is unavailable"))?;
+        if cgroup != state.control_group {
+            return Err(format!("admission member {unit} cgroup membership changed"));
+        }
+        if !self.process_matches_member_env(state.main_pid, &group.group, invocation) {
+            return Err(format!(
+                "admission member {unit} does not carry this group's managed launch environment"
+            ));
+        }
+        let cgroup_id = self
+            .kernel
+            .cgroup_id(&state.control_group)?
+            .filter(|value| *value != 0)
+            .ok_or_else(|| format!("admission member {unit} cgroup instance is unavailable"))?;
+        let start_ns = start_ticks_to_ns(start_ticks)?;
+        Ok(AdmissionMemberInstance {
+            unit: unit.to_string(),
+            invocation_id: invocation.to_string(),
+            main_pid: state.main_pid,
+            start_ns,
+            cgroup: state.control_group.clone(),
+            cgroup_id,
+        })
+    }
+
+    fn seal_admission_members(
+        &mut self,
+        group_id: &str,
+        unit_states: &BTreeMap<String, UnitState>,
+    ) {
+        if let Some(failure) = self.admission_members.failure() {
+            eprintln!("luwe-audio-supervisor: cannot seal admission member projection: {failure}");
+            return;
+        }
+        if self
+            .admission_members
+            .published()
+            .map(|projection| projection.group == group_id)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(group) = self.record.group(group_id).cloned() else {
+            return;
+        };
+        let mut members = BTreeMap::new();
+        for unit in [AUDIOD_UNIT, WIREPLUMBER_UNIT, PIPEWIRE_UNIT] {
+            let Some(state) = unit_states.get(unit) else {
+                eprintln!(
+                    "luwe-audio-supervisor: cannot seal admission member projection: {unit} state is missing"
+                );
+                return;
+            };
+            match self.confirm_admission_member(&group, unit, state) {
+                Ok(instance) => {
+                    members.insert(unit, instance);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "luwe-audio-supervisor: cannot seal admission member projection: {error}"
+                    );
+                    return;
+                }
+            }
+        }
+        let (Some(audiod), Some(wireplumber), Some(pipewire)) = (
+            members.remove(AUDIOD_UNIT),
+            members.remove(WIREPLUMBER_UNIT),
+            members.remove(PIPEWIRE_UNIT),
+        ) else {
+            return;
+        };
+        let projection = AdmissionMembersProjection {
+            v: crate::admission_members::ADMISSION_MEMBERS_VERSION,
+            boot: self.config.boot_id.clone(),
+            group: group_id.to_string(),
+            supervisor: self.config.supervisor_invocation.clone(),
+            epoch: 0,
+            audiod,
+            wireplumber,
+            pipewire,
+        };
+        match self.admission_members.publish(projection) {
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!(
+                    "luwe-audio-supervisor: cannot publish admission member projection: {error}"
+                );
+            }
+        }
     }
 
     fn now_ns(&self) -> u64 {

@@ -31,6 +31,20 @@ Runtime state lives in `/run/luwe/audio-supervisor/`:
   the unit start path before any `StopUnit` is issued.
 - `launch/current.json` — maintainer-readable launch record for the current
   candidate.
+- `admission-members.json` — supervisor-written, atomically replaced
+  `0640 root:luwe-audiod` projection of the sealed current admission
+  (`{v,boot,group,supervisor,epoch,audiod,wireplumber,pipewire}`). It is
+  published only after all three fixed member instances are confirmed from
+  the manager and kernel; audiod only reads it.
+- `admission-members.epoch` — the fixed, eight-byte little-endian `uint64`
+  authoritative epoch port for that projection. The supervisor updates it in
+  place, never by replacing the file; it writes an odd value before any stop,
+  revocation or generation switch, then publishes the new JSON and only then
+  writes the next nonzero even value. Zero or odd means no valid projection.
+  A missing or invalid epoch file in the same boot is never recreated.
+  If the invalidation write or fixed-file identity check fails, the supervisor
+  removes the projection JSON fail-closed, blocks candidate preparation and
+  relaunch, and still completes the necessary stop of the old group.
 - `evidence/<previous_group|cold>/<candidate_group>/{members,devices,connections}.json`
   — private `0600` evidence artifacts referenced by `ReadAdmission.evidence`.
 
@@ -356,9 +370,8 @@ published, but that grant must not take effect for the current-generation
 graph members until the old generation is closed: either a cold start has
 proven no residue (`previous_group: null`), or an upgrade or recovery has
 settled the old generation's complete `members`/`devices`/`connections`
-evidence. The frozen design `luwe/design/system-resources.md` (§M-R1,
-`system-resources.md:18`; anchor
-`tsic/lume-design@32f7c293eff327d9e19cc7364265b21e4431d4d2`) assigns this to
+evidence. The frozen design `luwe-audiod/design/system-audio.md` (§M-R1; anchor
+`tsic/luwe-design@77aa7ee97b4b89be2c6ed46b4056fc8cf6bda307`) assigns this to
 the administrator and the managed device policy: it grants the exact device
 type, instance and access direction at the minimum granularity the platform
 supports, and leaves unknown devices closed.

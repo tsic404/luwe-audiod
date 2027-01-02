@@ -1,0 +1,30 @@
+{
+  "v": 1,
+  "group_generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "entries": [
+    {
+      "grant": "ffeeddccbbaa99887766554433221100",
+      "device_instance": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      "card_node": "/dev/snd/controlC0",
+      "card_device": {
+        "major": 116,
+        "minor": 0,
+        "sysfs_path": "/sys/devices/pci0000:00/0000:00:1f.3/sound/card0",
+        "node_inode": 802
+      },
+      "inputs": [
+        {
+          "actual_input": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+          "node_path": "/dev/snd/pcmC0D0c",
+          "node_device": {
+            "major": 116,
+            "minor": 16,
+            "sysfs_path": "/sys/devices/pci0000:00/0000:00:1f.3/sound/card0/pcmC0D0c",
+            "node_inode": 801
+          },
+          "direction": "capture"
+        }
+      ]
+    }
+  ]
+}

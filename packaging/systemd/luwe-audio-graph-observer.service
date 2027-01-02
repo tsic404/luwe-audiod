@@ -1,0 +1,36 @@
+[Unit]
+Description=LUWE managed PipeWire graph binding observer
+Documentation=https://github.com/tsic404/luwe-audiod
+BindsTo=luwe-audio-pipewire.service
+PartOf=luwe-audio-group.target
+RefuseManualStart=yes
+ConditionPathExists=/run/luwe/audio-supervisor/current-group.env
+After=local-fs.target luwe-audio-pipewire.service
+
+[Service]
+Type=simple
+User=luwe-audiod
+Group=luwe-audiod
+EnvironmentFile=/run/luwe/audio-supervisor/current-group.env
+Environment=LUWE_AUDIOD_GRAPH_PRODUCER_CONFIG=/etc/luwe/audio-graph-producer.json
+ExecStart=/usr/bin/luwe-audio-graph-observer
+RuntimeDirectory=luwe/audio-graph-producer
+RuntimeDirectoryMode=0710
+RuntimeDirectoryPreserve=no
+ReadWritePaths=/run/luwe/audio-graph-producer
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+Restart=on-failure
+RestartSec=1s
+TimeoutStopSec=5s
+KillMode=control-group
+
+[Install]
+WantedBy=
